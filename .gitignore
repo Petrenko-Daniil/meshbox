@@ -1,0 +1,22 @@
+# Fetched engine sources (engine/third_party/fetch.sh)
+/third_party/*
+!/third_party/fetch.sh
+
+# Build and test output
+/bin/
+*.test
+*.out
+coverage.*
+
+# Local tooling and private files
+/.tools/
+/.cache/
+/.private/
+/CLAUDE.local.md
+/AGENTS.local.md
+/.claude/
+.idea/
+.vscode/
+*.swp
+.DS_Store
+__pycache__/

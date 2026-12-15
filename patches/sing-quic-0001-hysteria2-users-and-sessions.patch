@@ -1,0 +1,161 @@
+--- a/hysteria2/service.go
++++ b/hysteria2/service.go
+@@ -9,6 +9,7 @@
+ 	"os"
+ 	"runtime"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/sagernet/quic-go"
+@@ -68,7 +69,10 @@
+ 	geckoMaxPacketSize    int
+ 	tlsConfig             aTLS.ServerConfig
+ 	quicConfig            *quic.Config
++	userAccess            sync.RWMutex
+ 	userMap               map[string]U
++	sessionAccess         sync.Mutex
++	sessions              map[U]map[*serverSession[U]]struct{}
+ 	udpDisabled           bool
+ 	udpTimeout            time.Duration
+ 	handler               ServerHandler
+@@ -139,6 +143,7 @@
+ 		tlsConfig:             options.TLSConfig,
+ 		quicConfig:            quicConfig,
+ 		userMap:               make(map[string]U),
++		sessions:              make(map[U]map[*serverSession[U]]struct{}),
+ 		udpDisabled:           options.UDPDisabled,
+ 		udpTimeout:            options.UDPTimeout,
+ 		handler:               options.Handler,
+@@ -153,7 +158,56 @@
+ 	for i, user := range userList {
+ 		userMap[passwordList[i]] = user
+ 	}
++	s.userAccess.Lock()
+ 	s.userMap = userMap
++	s.userAccess.Unlock()
++}
++
++func (s *Service[U]) registerSession(user U, sess *serverSession[U]) {
++	s.sessionAccess.Lock()
++	defer s.sessionAccess.Unlock()
++	if s.sessions == nil {
++		s.sessions = make(map[U]map[*serverSession[U]]struct{})
++	}
++	set := s.sessions[user]
++	if set == nil {
++		set = make(map[*serverSession[U]]struct{})
++		s.sessions[user] = set
++	}
++	set[sess] = struct{}{}
++}
++
++func (s *Service[U]) unregisterSession(user U, sess *serverSession[U]) {
++	s.sessionAccess.Lock()
++	defer s.sessionAccess.Unlock()
++	if set := s.sessions[user]; set != nil {
++		delete(set, sess)
++		if len(set) == 0 {
++			delete(s.sessions, user)
++		}
++	}
++}
++
++func (s *Service[U]) CloseUser(user U) int {
++	s.sessionAccess.Lock()
++	set := s.sessions[user]
++	var toClose []*serverSession[U]
++	if len(set) > 0 {
++		toClose = make([]*serverSession[U], 0, len(set))
++		for sess := range set {
++			toClose = append(toClose, sess)
++		}
++		delete(s.sessions, user)
++	}
++	s.sessionAccess.Unlock()
++	if len(toClose) == 0 {
++		return 0
++	}
++	err := E.New("user session closed")
++	for _, sess := range toClose {
++		sess.closeWithError(err)
++	}
++	return len(toClose)
+ }
+ 
+ func (s *Service[U]) Start(conn net.PacketConn) error {
+@@ -252,6 +306,9 @@
+ 		StreamDispatcher: session.dispatchStream,
+ 	}
+ 	_ = httpServer.ServeQUICConn(connection)
++	if session.authenticated.Load() {
++		s.unregisterSession(session.authUser, session)
++	}
+ 	_ = connection.CloseWithError(0, "")
+ }
+ 
+@@ -262,7 +319,8 @@
+ 	connAccess    sync.Mutex
+ 	connDone      chan struct{}
+ 	connErr       error
+-	authenticated bool
++	authAccess    sync.Mutex
++	authenticated atomic.Bool
+ 	authUser      U
+ 	udpAccess     sync.RWMutex
+ 	udpConnMap    map[uint32]*udpPacketConn
+@@ -270,7 +328,9 @@
+ 
+ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
+-		if s.authenticated {
++		s.authAccess.Lock()
++		if s.authenticated.Load() {
++			s.authAccess.Unlock()
+ 			protocol.AuthResponseToHeader(w.Header(), protocol.AuthResponse{
+ 				UDPEnabled: !s.udpDisabled,
+ 				Rx:         s.receiveBPS,
+@@ -280,19 +340,27 @@
+ 			return
+ 		}
+ 		request := protocol.AuthRequestFromHeader(r.Header)
++		if s.receiveBPS > 0 && s.ignoreClientBandwidth && request.Rx == 0 {
++			s.authAccess.Unlock()
++			s.logger.Debug("process connection from ", r.RemoteAddr, ": BBR disabled by server")
++			s.masqueradeHandler.ServeHTTP(w, r)
++			return
++		}
++		s.userAccess.RLock()
+ 		user, loaded := s.userMap[request.Auth]
++		if loaded {
++			s.authUser = user
++			s.authenticated.Store(true)
++			s.Service.registerSession(user, s)
++		}
++		s.userAccess.RUnlock()
++		s.authAccess.Unlock()
+ 		if !loaded {
+ 			s.masqueradeHandler.ServeHTTP(w, r)
+ 			return
+ 		}
+-		s.authUser = user
+-		s.authenticated = true
+ 		var rxAuto bool
+-		if s.receiveBPS > 0 && s.ignoreClientBandwidth && request.Rx == 0 {
+-			s.logger.Debug("process connection from ", r.RemoteAddr, ": BBR disabled by server")
+-			s.masqueradeHandler.ServeHTTP(w, r)
+-			return
+-		} else if !(s.receiveBPS == 0 && s.ignoreClientBandwidth) && request.Rx > 0 {
++		if !(s.receiveBPS == 0 && s.ignoreClientBandwidth) && request.Rx > 0 {
+ 			rx := request.Rx
+ 			if s.sendBPS > 0 && rx > s.sendBPS {
+ 				rx = s.sendBPS
+@@ -329,7 +397,7 @@
+ }
+ 
+ func (s *serverSession[U]) dispatchStream(frameType http3.FrameType, stream *quic.Stream, err error) (bool, error) {
+-	if !s.authenticated || err != nil {
++	if !s.authenticated.Load() || err != nil {
+ 		return false, nil
+ 	}
+ 	if frameType != protocol.FrameTypeTCPRequest {

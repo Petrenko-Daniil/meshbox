@@ -1,0 +1,645 @@
+package meshbox
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"slices"
+	"sync"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
+	sjson "github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
+)
+
+// ServerConfig configures an in-process meshbox Server instance.
+type ServerConfig struct {
+	// LogLevel is the sing-box log level. Default "warn".
+	LogLevel string
+	// RawConfig optionally supplies the base sing-box JSON configuration.
+	// When empty, a minimal config with a "direct" outbound and final route
+	// is created.
+	RawConfig json.RawMessage
+}
+
+type inboundManagerCtrl interface {
+	StartInbound(tag string) error
+	Remove(tag string) error
+}
+
+type endpointManagerCtrl interface {
+	StartEndpointTag(tag string) error
+	Remove(tag string) error
+}
+
+type vlessUserUpdater interface {
+	UpdateUsers(users []option.VLESSUser)
+}
+
+type hysteria2UserUpdater interface {
+	UpdateUsers(users []option.Hysteria2User)
+	CloseUserSessions(userKey string) int
+}
+
+type wireguardPeerManager interface {
+	AddPeer(peer option.WireGuardPeer) error
+	RemovePeer(publicKey string) error
+	ReplacePeers(peers []option.WireGuardPeer) error
+}
+
+type managedEntry struct {
+	typ        string
+	isEndpoint bool
+	port       uint16
+}
+
+// Server manages in-process server inbounds/endpoints, online users, AWG peers,
+// and live user session termination without restarting the box.
+type Server struct {
+	box     *Box
+	tracker *sessionTracker
+
+	mu      sync.Mutex
+	started bool
+	closed  bool
+	entries map[string]managedEntry
+	users   map[string][]User
+	awgPeer map[string][]AWGPeer
+	// awgIPs maps endpoint tag -> peer prefix -> userKey for session attribution.
+	awgIPs map[string][]awgPrefixOwner
+}
+
+type awgPrefixOwner struct {
+	prefix  netip.Prefix
+	userKey string
+}
+
+// NewServer constructs an in-process meshbox Server. Call Start before expecting
+// traffic; inbounds may be added before or after Start.
+func NewServer(cfg ServerConfig) (*Server, error) {
+	raw := cfg.RawConfig
+	if len(raw) == 0 {
+		lvl := cfg.LogLevel
+		if lvl == "" {
+			lvl = "warn"
+		}
+		var err error
+		raw, err = json.Marshal(map[string]any{
+			"log": map[string]any{"level": lvl},
+			"outbounds": []any{
+				map[string]any{"type": "direct", "tag": "direct"},
+			},
+			"route": map[string]any{"final": "direct"},
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	b, err := New(Options{RawConfig: raw})
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{
+		box:     b,
+		entries: make(map[string]managedEntry),
+		users:   make(map[string][]User),
+		awgPeer: make(map[string][]AWGPeer),
+		awgIPs:  make(map[string][]awgPrefixOwner),
+	}
+	s.tracker = newSessionTracker(s.resolveAWGUser)
+	b.Router().AppendTracker(s.tracker)
+	return s, nil
+}
+
+func (s *Server) resolveAWGUser(inboundTag string, source netip.Addr) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	owners := s.awgIPs[inboundTag]
+	bestBits := -1
+	bestUser := ""
+	for _, o := range owners {
+		if o.prefix.Contains(source) && o.prefix.Bits() > bestBits {
+			bestBits = o.prefix.Bits()
+			bestUser = o.userKey
+		}
+	}
+	return bestUser
+}
+
+// Start starts the server box and any inbounds already registered.
+func (s *Server) Start() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("meshbox: server is closed")
+	}
+	if s.started {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+	if err := s.box.Start(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.started = true
+	s.mu.Unlock()
+	return nil
+}
+
+// Close shuts down the server box and all inbounds/sessions.
+func (s *Server) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.mu.Unlock()
+	return s.box.Close()
+}
+
+// Box returns the underlying meshbox Box.
+func (s *Server) Box() *Box { return s.box }
+
+// UpsertInbound creates or replaces a server inbound (VLESS+Reality, Hysteria2,
+// WireGuard/AmneziaWG, or RawInboundSpec) in-process.
+func (s *Server) UpsertInbound(spec InboundSpec) error {
+	if spec == nil {
+		return errors.New("meshbox: nil inbound spec")
+	}
+	tag := spec.InboundTag()
+	if tag == "" {
+		return errors.New("meshbox: inbound tag is required")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("meshbox: server is closed")
+	}
+
+	port, err := resolveInboundPort(spec)
+	if err != nil {
+		return err
+	}
+	raw, err := spec.buildJSON(port)
+	if err != nil {
+		return err
+	}
+
+	if spec.isEndpoint() {
+		epOpt, err := sjson.UnmarshalExtendedContext[option.Endpoint](s.box.Context(), raw)
+		if err != nil {
+			return fmt.Errorf("meshbox: parse endpoint %q: %w", tag, err)
+		}
+		if err := s.removeLocked(tag); err != nil {
+			return err
+		}
+		logger := s.box.box.LogFactory().NewLogger(fmt.Sprintf("endpoint/%s[%s]", epOpt.Type, tag))
+		epCtx := adapter.WithContext(s.box.Context(), &adapter.InboundContext{Outbound: tag})
+		if err := s.box.Endpoint().Create(epCtx, s.box.Router(), logger, tag, epOpt.Type, epOpt.Options); err != nil {
+			return fmt.Errorf("meshbox: create endpoint %q: %w", tag, err)
+		}
+		if s.started {
+			ctrl, ok := s.box.Endpoint().(endpointManagerCtrl)
+			if !ok {
+				return errors.New("meshbox: endpoint manager does not support online start")
+			}
+			if err := ctrl.StartEndpointTag(tag); err != nil {
+				_ = ctrl.Remove(tag)
+				return fmt.Errorf("meshbox: start endpoint %q: %w", tag, err)
+			}
+		}
+		s.entries[tag] = managedEntry{typ: epOpt.Type, isEndpoint: true, port: port}
+		if awg, ok := spec.(AWGInbound); ok {
+			s.setAWGPeersLocked(tag, awg.Peers)
+		}
+		return nil
+	}
+
+	inOpt, err := sjson.UnmarshalExtendedContext[option.Inbound](s.box.Context(), raw)
+	if err != nil {
+		return fmt.Errorf("meshbox: parse inbound %q: %w", tag, err)
+	}
+	if err := s.removeLocked(tag); err != nil {
+		return err
+	}
+	logger := s.box.box.LogFactory().NewLogger(fmt.Sprintf("inbound/%s[%s]", inOpt.Type, tag))
+	if err := s.box.Inbound().Create(s.box.Context(), s.box.Router(), logger, tag, inOpt.Type, inOpt.Options); err != nil {
+		return fmt.Errorf("meshbox: create inbound %q: %w", tag, err)
+	}
+	if s.started {
+		ctrl, ok := s.box.Inbound().(inboundManagerCtrl)
+		if !ok {
+			return errors.New("meshbox: inbound manager does not support online start")
+		}
+		if err := ctrl.StartInbound(tag); err != nil {
+			_ = ctrl.Remove(tag)
+			return fmt.Errorf("meshbox: start inbound %q: %w", tag, err)
+		}
+	}
+	s.entries[tag] = managedEntry{typ: inOpt.Type, isEndpoint: false, port: port}
+	switch v := spec.(type) {
+	case VLESSRealityInbound:
+		s.users[tag] = slices.Clone(v.Users)
+	case Hysteria2Inbound:
+		s.users[tag] = slices.Clone(v.Users)
+	}
+	return nil
+}
+
+func (s *Server) removeLocked(tag string) error {
+	prev, exists := s.entries[tag]
+	if !exists {
+		return nil
+	}
+	if prev.isEndpoint {
+		ctrl, ok := s.box.Endpoint().(endpointManagerCtrl)
+		if !ok {
+			return errors.New("meshbox: endpoint manager does not support online remove")
+		}
+		if err := ctrl.Remove(tag); err != nil {
+			return fmt.Errorf("meshbox: remove endpoint %q: %w", tag, err)
+		}
+		delete(s.awgPeer, tag)
+		delete(s.awgIPs, tag)
+	} else {
+		ctrl, ok := s.box.Inbound().(inboundManagerCtrl)
+		if !ok {
+			return errors.New("meshbox: inbound manager does not support online remove")
+		}
+		if err := ctrl.Remove(tag); err != nil {
+			return fmt.Errorf("meshbox: remove inbound %q: %w", tag, err)
+		}
+		delete(s.users, tag)
+	}
+	delete(s.entries, tag)
+	return nil
+}
+
+// RemoveInbound stops and removes the inbound or endpoint identified by tag.
+func (s *Server) RemoveInbound(tag string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("meshbox: server is closed")
+	}
+	return s.removeLocked(tag)
+}
+
+// Inbounds returns the sorted list of active inbound/endpoint tags.
+func (s *Server) Inbounds() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.entries))
+	for tag := range s.entries {
+		out = append(out, tag)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// InboundPort returns the resolved listening port of a managed inbound/endpoint.
+func (s *Server) InboundPort(tag string) (uint16, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.entries[tag]
+	if !ok {
+		return 0, fmt.Errorf("meshbox: unknown inbound %q", tag)
+	}
+	return e.port, nil
+}
+
+// AddUser adds or replaces one user (keyed by User.Key) on a running inbound.
+func (s *Server) AddUser(tag string, user User) error {
+	if user.Key == "" {
+		return errors.New("meshbox: user Key is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := slices.Clone(s.users[tag])
+	replaced := false
+	for i := range cur {
+		if cur[i].Key == user.Key {
+			cur[i] = user
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		cur = append(cur, user)
+	}
+	return s.replaceUsersLocked(tag, cur)
+}
+
+// RemoveUser removes userKey from the inbound identified by tag without
+// restarting the box.
+func (s *Server) RemoveUser(tag string, userKey string) error {
+	if userKey == "" {
+		return errors.New("meshbox: userKey is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := slices.Clone(s.users[tag])
+	cur = slices.DeleteFunc(cur, func(u User) bool { return u.Key == userKey })
+	return s.replaceUsersLocked(tag, cur)
+}
+
+// ReplaceUsers atomically replaces the full user list on the inbound tag.
+func (s *Server) ReplaceUsers(tag string, users []User) error {
+	seen := make(map[string]struct{}, len(users))
+	for _, u := range users {
+		if u.Key == "" {
+			return errors.New("meshbox: user Key is required")
+		}
+		if _, dup := seen[u.Key]; dup {
+			return fmt.Errorf("meshbox: duplicate user key %q", u.Key)
+		}
+		seen[u.Key] = struct{}{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.replaceUsersLocked(tag, slices.Clone(users))
+}
+
+// Users returns a snapshot of the configured users on inbound tag.
+func (s *Server) Users(tag string) ([]User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.entries[tag]; !ok {
+		return nil, fmt.Errorf("meshbox: unknown inbound %q", tag)
+	}
+	return slices.Clone(s.users[tag]), nil
+}
+
+func (s *Server) replaceUsersLocked(tag string, users []User) error {
+	if s.closed {
+		return errors.New("meshbox: server is closed")
+	}
+	entry, ok := s.entries[tag]
+	if !ok {
+		return fmt.Errorf("meshbox: unknown inbound %q", tag)
+	}
+	if entry.isEndpoint {
+		return fmt.Errorf("meshbox: inbound %q is an endpoint, not a user inbound", tag)
+	}
+	in, found := s.box.Inbound().Get(tag)
+	if !found {
+		return fmt.Errorf("meshbox: inbound %q not registered", tag)
+	}
+	switch entry.typ {
+	case "vless":
+		updater, ok := in.(vlessUserUpdater)
+		if !ok {
+			return fmt.Errorf("meshbox: inbound %q does not support online user updates", tag)
+		}
+		vlessUsers := make([]option.VLESSUser, 0, len(users))
+		for _, u := range users {
+			if u.UUID == "" {
+				return fmt.Errorf("meshbox: vless user %q requires UUID", u.Key)
+			}
+			vlessUsers = append(vlessUsers, option.VLESSUser{Name: u.Key, UUID: u.UUID, Flow: u.Flow})
+		}
+		updater.UpdateUsers(vlessUsers)
+		s.users[tag] = users
+		return nil
+	case "hysteria2":
+		updater, ok := in.(hysteria2UserUpdater)
+		if !ok {
+			return fmt.Errorf("meshbox: inbound %q does not support online user updates", tag)
+		}
+		hyUsers := make([]option.Hysteria2User, 0, len(users))
+		for _, u := range users {
+			if u.Password == "" {
+				return fmt.Errorf("meshbox: hysteria2 user %q requires Password", u.Key)
+			}
+			hyUsers = append(hyUsers, option.Hysteria2User{Name: u.Key, Password: u.Password})
+		}
+		updater.UpdateUsers(hyUsers)
+		s.users[tag] = users
+		return nil
+	default:
+		return fmt.Errorf("meshbox: inbound %q (%s) does not support user management", tag, entry.typ)
+	}
+}
+
+// AddAWGPeer adds or updates a peer on a running WireGuard/AmneziaWG endpoint.
+func (s *Server) AddAWGPeer(tag string, peer AWGPeer) error {
+	wgPeer, err := toOptionWGPeer(peer)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mgr, err := s.awgManagerLocked(tag)
+	if err != nil {
+		return err
+	}
+	if err := mgr.AddPeer(wgPeer); err != nil {
+		return err
+	}
+	cur := slices.Clone(s.awgPeer[tag])
+	replaced := false
+	for i := range cur {
+		if cur[i].PublicKey == peer.PublicKey {
+			cur[i] = peer
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		cur = append(cur, peer)
+	}
+	s.setAWGPeersLocked(tag, cur)
+	return nil
+}
+
+// RemoveAWGPeer removes a peer by base64 public key from a WireGuard/AmneziaWG endpoint.
+func (s *Server) RemoveAWGPeer(tag string, publicKey string) error {
+	if publicKey == "" {
+		return errors.New("meshbox: publicKey is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mgr, err := s.awgManagerLocked(tag)
+	if err != nil {
+		return err
+	}
+	if err := mgr.RemovePeer(publicKey); err != nil {
+		return err
+	}
+	cur := slices.DeleteFunc(slices.Clone(s.awgPeer[tag]), func(p AWGPeer) bool {
+		return p.PublicKey == publicKey
+	})
+	s.setAWGPeersLocked(tag, cur)
+	return nil
+}
+
+// ReplaceAWGPeers replaces all peers on a WireGuard/AmneziaWG endpoint.
+func (s *Server) ReplaceAWGPeers(tag string, peers []AWGPeer) error {
+	wgPeers := make([]option.WireGuardPeer, 0, len(peers))
+	for _, p := range peers {
+		wp, err := toOptionWGPeer(p)
+		if err != nil {
+			return err
+		}
+		wgPeers = append(wgPeers, wp)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mgr, err := s.awgManagerLocked(tag)
+	if err != nil {
+		return err
+	}
+	if err := mgr.ReplacePeers(wgPeers); err != nil {
+		return err
+	}
+	s.setAWGPeersLocked(tag, slices.Clone(peers))
+	return nil
+}
+
+func (s *Server) awgManagerLocked(tag string) (wireguardPeerManager, error) {
+	if s.closed {
+		return nil, errors.New("meshbox: server is closed")
+	}
+	entry, ok := s.entries[tag]
+	if !ok || !entry.isEndpoint {
+		return nil, fmt.Errorf("meshbox: unknown awg endpoint %q", tag)
+	}
+	ep, found := s.box.Endpoint().Get(tag)
+	if !found {
+		return nil, fmt.Errorf("meshbox: endpoint %q not registered", tag)
+	}
+	mgr, ok := ep.(wireguardPeerManager)
+	if !ok {
+		return nil, fmt.Errorf("meshbox: endpoint %q does not support online peer management", tag)
+	}
+	return mgr, nil
+}
+
+func (s *Server) setAWGPeersLocked(tag string, peers []AWGPeer) {
+	s.awgPeer[tag] = peers
+	var owners []awgPrefixOwner
+	for _, p := range peers {
+		if p.UserKey == "" {
+			continue
+		}
+		for _, pfx := range p.AllowedIPs {
+			owners = append(owners, awgPrefixOwner{prefix: pfx, userKey: p.UserKey})
+		}
+	}
+	s.awgIPs[tag] = owners
+}
+
+func toOptionWGPeer(p AWGPeer) (option.WireGuardPeer, error) {
+	if p.PublicKey == "" {
+		return option.WireGuardPeer{}, errors.New("meshbox: awg peer requires PublicKey")
+	}
+	if len(p.AllowedIPs) == 0 {
+		return option.WireGuardPeer{}, errors.New("meshbox: awg peer requires AllowedIPs")
+	}
+	var addr string
+	var port uint16
+	if p.Endpoint != "" {
+		sa := M.ParseSocksaddr(p.Endpoint)
+		addr = sa.AddrString()
+		port = sa.Port
+	}
+	return option.WireGuardPeer{
+		Address:                     addr,
+		Port:                        port,
+		PublicKey:                   p.PublicKey,
+		PreSharedKey:                p.PreSharedKey,
+		AllowedIPs:                  slices.Clone(p.AllowedIPs),
+		PersistentKeepaliveInterval: option.AWGRange(p.PersistentKeepalive),
+		Reserved:                    slices.Clone(p.Reserved),
+	}, nil
+}
+
+// Sessions returns currently active sessions grouped by user key.
+func (s *Server) Sessions() map[string][]SessionInfo {
+	return s.tracker.snapshot()
+}
+
+// KillSessions terminates all live TCP, UDP, and QUIC sessions belonging to userKey.
+// Returns the number of killed sessions.
+func (s *Server) KillSessions(userKey string) int {
+	if userKey == "" {
+		return 0
+	}
+	killed := s.tracker.killUser(userKey)
+	s.mu.Lock()
+	var hy []hysteria2UserUpdater
+	for tag, entry := range s.entries {
+		if !entry.isEndpoint && entry.typ == "hysteria2" {
+			if in, ok := s.box.Inbound().Get(tag); ok {
+				if h, ok := in.(hysteria2UserUpdater); ok {
+					hy = append(hy, h)
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+	hyKilled := 0
+	for _, h := range hy {
+		hyKilled += h.CloseUserSessions(userKey)
+	}
+	if killed > 0 {
+		return killed
+	}
+	return hyKilled
+}
+
+func resolveInboundPort(spec InboundSpec) (uint16, error) {
+	switch s := spec.(type) {
+	case VLESSRealityInbound:
+		if s.ListenPort != 0 {
+			return s.ListenPort, nil
+		}
+		addr := s.ListenAddr
+		if addr == "" {
+			addr = "0.0.0.0"
+		}
+		return pickFreeTCPPort(addr)
+	case Hysteria2Inbound:
+		if s.ListenPort != 0 {
+			return s.ListenPort, nil
+		}
+		addr := s.ListenAddr
+		if addr == "" {
+			addr = "0.0.0.0"
+		}
+		return pickFreeUDPPort(addr)
+	case AWGInbound:
+		if s.ListenPort != 0 {
+			return s.ListenPort, nil
+		}
+		return pickFreeUDPPort("127.0.0.1")
+	default:
+		return 0, nil
+	}
+}
+
+func pickFreeTCPPort(host string) (uint16, error) {
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return 0, fmt.Errorf("meshbox: pick tcp port: %w", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return uint16(port), nil //nolint:gosec // port from net.TCPAddr
+}
+
+func pickFreeUDPPort(host string) (uint16, error) {
+	pc, err := net.ListenPacket("udp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return 0, fmt.Errorf("meshbox: pick udp port: %w", err)
+	}
+	port := pc.LocalAddr().(*net.UDPAddr).Port
+	_ = pc.Close()
+	return uint16(port), nil //nolint:gosec // port from net.UDPAddr
+}

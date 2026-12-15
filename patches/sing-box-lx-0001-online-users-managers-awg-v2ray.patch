@@ -1,0 +1,938 @@
+diff --git a/adapter/endpoint/manager.go b/adapter/endpoint/manager.go
+index c1b50d3..9079da9 100644
+--- a/adapter/endpoint/manager.go
++++ b/adapter/endpoint/manager.go
+@@ -2,6 +2,7 @@ package endpoint
+ 
+ import (
+ 	"context"
++	"slices"
+ 	"sync"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -63,6 +64,59 @@ func (m *Manager) StartEndpoint(endpoint adapter.Endpoint) error {
+ 	return endpointScope.Start("endpoint/"+endpoint.Type()+"["+endpoint.Tag()+"]", endpoint, adapter.StartStateStart)
+ }
+ 
++func (m *Manager) StartEndpointTag(tag string) error {
++	m.access.Lock()
++	ep, loaded := m.endpointByTag[tag]
++	if !loaded {
++		m.access.Unlock()
++		return E.New("endpoint not found: ", tag)
++	}
++	if m.scope == nil {
++		m.access.Unlock()
++		return nil
++	}
++	epScope := m.endpointScope(ep)
++	m.access.Unlock()
++	name := "endpoint/" + ep.Type() + "[" + ep.Tag() + "]"
++	for _, stage := range adapter.ListStartStages {
++		if stage == adapter.StartStateStart {
++			if err := epScope.Start(name, ep, stage); err != nil {
++				_ = epScope.Close()
++				return err
++			}
++			continue
++		}
++		if err := epScope.Start(name, ep, stage); err != nil {
++			_ = epScope.Close()
++			return err
++		}
++	}
++	return nil
++}
++
++func (m *Manager) Remove(tag string) error {
++	m.access.Lock()
++	ep, loaded := m.endpointByTag[tag]
++	if !loaded {
++		m.access.Unlock()
++		return nil
++	}
++	delete(m.endpointByTag, tag)
++	m.endpoints = slices.DeleteFunc(m.endpoints, func(it adapter.Endpoint) bool {
++		return it == ep
++	})
++	epScope := m.endpointScopes[ep]
++	delete(m.endpointScopes, ep)
++	m.endpointClosers = slices.DeleteFunc(m.endpointClosers, func(c endpointCloser) bool {
++		return c.scope == epScope
++	})
++	m.access.Unlock()
++	if epScope != nil {
++		return epScope.Close()
++	}
++	return nil
++}
++
+ func (m *Manager) Endpoints() []adapter.Endpoint {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+diff --git a/adapter/inbound/manager.go b/adapter/inbound/manager.go
+index bafb15d..6bf8d84 100644
+--- a/adapter/inbound/manager.go
++++ b/adapter/inbound/manager.go
+@@ -2,6 +2,7 @@ package inbound
+ 
+ import (
+ 	"context"
++	"slices"
+ 	"sync"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -15,6 +16,7 @@ type Manager struct {
+ 	registry     adapter.InboundRegistry
+ 	endpoint     adapter.EndpointManager
+ 	access       sync.Mutex
++	scope        *adapter.Scope
+ 	inbounds     []adapter.Inbound
+ 	inboundByTag map[string]adapter.Inbound
+ }
+@@ -29,7 +31,10 @@ func NewManager(registry adapter.InboundRegistry, endpoint adapter.EndpointManag
+ 
+ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	m.access.Lock()
+-	inbounds := m.inbounds
++	if stage == adapter.StartStateInitialize {
++		m.scope = scope
++	}
++	inbounds := slices.Clone(m.inbounds)
+ 	m.access.Unlock()
+ 	for _, inbound := range inbounds {
+ 		name := "inbound/" + inbound.Type() + "[" + inbound.Tag() + "]"
+@@ -41,6 +46,46 @@ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	return nil
+ }
+ 
++func (m *Manager) StartInbound(tag string) error {
++	m.access.Lock()
++	inbound, loaded := m.inboundByTag[tag]
++	scope := m.scope
++	m.access.Unlock()
++	if !loaded {
++		return E.New("inbound not found: ", tag)
++	}
++	if scope == nil {
++		return nil
++	}
++	name := "inbound/" + inbound.Type() + "[" + inbound.Tag() + "]"
++	for _, stage := range adapter.ListStartStages {
++		if err := scope.Start(name, inbound, stage); err != nil {
++			_ = scope.CloseChild(inbound)
++			return err
++		}
++	}
++	return nil
++}
++
++func (m *Manager) Remove(tag string) error {
++	m.access.Lock()
++	inbound, loaded := m.inboundByTag[tag]
++	if !loaded {
++		m.access.Unlock()
++		return nil
++	}
++	delete(m.inboundByTag, tag)
++	m.inbounds = slices.DeleteFunc(m.inbounds, func(it adapter.Inbound) bool {
++		return it == inbound
++	})
++	scope := m.scope
++	m.access.Unlock()
++	if scope != nil {
++		return scope.CloseChild(inbound)
++	}
++	return nil
++}
++
+ func (m *Manager) Inbounds() []adapter.Inbound {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+diff --git a/adapter/lifecycle.go b/adapter/lifecycle.go
+index 1e9922e..500f43b 100644
+--- a/adapter/lifecycle.go
++++ b/adapter/lifecycle.go
+@@ -125,6 +125,19 @@ func (s *Scope) Start(name string, component Lifecycle, stage StartStage) error
+ 	return nil
+ }
+ 
++func (s *Scope) CloseChild(component Lifecycle) error {
++	s.access.Lock()
++	child, loaded := s.children[component]
++	if loaded {
++		delete(s.children, component)
++	}
++	s.access.Unlock()
++	if !loaded {
++		return nil
++	}
++	return child.Close()
++}
++
+ func (s *Scope) Close() error {
+ 	s.access.Lock()
+ 	s.cancel()
+diff --git a/protocol/hysteria2/inbound.go b/protocol/hysteria2/inbound.go
+index 8fd7332..1e93841 100644
+--- a/protocol/hysteria2/inbound.go
++++ b/protocol/hysteria2/inbound.go
+@@ -8,6 +8,9 @@ import (
+ 	"net/netip"
+ 	"net/url"
+ 	"os"
++	"slices"
++	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -25,6 +28,7 @@ import (
+ 	"github.com/sagernet/sing/common"
+ 	"github.com/sagernet/sing/common/auth"
+ 	E "github.com/sagernet/sing/common/exceptions"
++	F "github.com/sagernet/sing/common/format"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+ 	"github.com/sagernet/sing/service"
+@@ -37,12 +41,48 @@ func RegisterInbound(registry *inbound.Registry) {
+ 
+ type Inbound struct {
+ 	inbound.Adapter
+-	router       adapter.Router
+-	logger       log.ContextLogger
+-	listener     *listener.Listener
+-	tlsConfig    tls.ServerConfig
+-	service      *hysteria2.Service[int]
+-	userNameList []string
++	router    adapter.Router
++	logger    log.ContextLogger
++	listener  *listener.Listener
++	tlsConfig tls.ServerConfig
++	service   *hysteria2.Service[string]
++	userMu    sync.Mutex
++	users     []option.Hysteria2User
++}
++
++func hysteria2UserKey(index int, user option.Hysteria2User) string {
++	if user.Name != "" {
++		return user.Name
++	}
++	return "\x00idx:" + F.ToString(index)
++}
++
++func (h *Inbound) applyUsers(users []option.Hysteria2User) {
++	keys := make([]string, len(users))
++	passwords := make([]string, len(users))
++	for i, u := range users {
++		keys[i] = hysteria2UserKey(i, u)
++		passwords[i] = u.Password
++	}
++	h.service.UpdateUsers(keys, passwords)
++}
++
++func (h *Inbound) UpdateUsers(users []option.Hysteria2User) {
++	cloned := slices.Clone(users)
++	h.userMu.Lock()
++	h.users = cloned
++	h.applyUsers(cloned)
++	h.userMu.Unlock()
++}
++
++func (h *Inbound) Users() []option.Hysteria2User {
++	h.userMu.Lock()
++	defer h.userMu.Unlock()
++	return slices.Clone(h.users)
++}
++
++func (h *Inbound) CloseUserSessions(userKey string) int {
++	return h.service.CloseUser(userKey)
+ }
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.Hysteria2InboundOptions) (adapter.Inbound, error) {
+@@ -180,7 +220,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 			}
+ 		}
+ 	}
+-	hysteriaService, err := hysteria2.NewService[int](hysteria2.ServiceOptions{
++	hysteriaService, err := hysteria2.NewService[string](hysteria2.ServiceOptions{
+ 		Context:            ctx,
+ 		Logger:             logger,
+ 		BrutalDebug:        options.BrutalDebug,
+@@ -210,17 +250,9 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	userList := make([]int, 0, len(options.Users))
+-	userNameList := make([]string, 0, len(options.Users))
+-	userPasswordList := make([]string, 0, len(options.Users))
+-	for index, user := range options.Users {
+-		userList = append(userList, index)
+-		userNameList = append(userNameList, user.Name)
+-		userPasswordList = append(userPasswordList, user.Password)
+-	}
+-	hysteriaService.UpdateUsers(userList, userPasswordList)
+ 	inbound.service = hysteriaService
+-	inbound.userNameList = userNameList
++	inbound.users = slices.Clone(options.Users)
++	inbound.applyUsers(inbound.users)
+ 	return inbound, nil
+ }
+ 
+@@ -236,10 +268,10 @@ func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, source M.S
+ 	metadata.Source = source
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
+-	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
+-		metadata.User = userName
+-		h.logger.InfoContext(ctx, "[", userName, "] inbound connection to ", metadata.Destination)
++	userKey, loaded := auth.UserFromContext[string](ctx)
++	if loaded && userKey != "" && !strings.HasPrefix(userKey, "\x00idx:") {
++		metadata.User = userKey
++		h.logger.InfoContext(ctx, "[", userKey, "] inbound connection to ", metadata.Destination)
+ 	} else {
+ 		h.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
+ 	}
+@@ -258,10 +290,10 @@ func (h *Inbound) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn,
+ 	metadata.Source = source
+ 	metadata.Destination = destination
+ 	h.logger.InfoContext(ctx, "inbound packet connection from ", metadata.Source)
+-	userID, _ := auth.UserFromContext[int](ctx)
+-	if userName := h.userNameList[userID]; userName != "" {
+-		metadata.User = userName
+-		h.logger.InfoContext(ctx, "[", userName, "] inbound packet connection to ", metadata.Destination)
++	userKey, loaded := auth.UserFromContext[string](ctx)
++	if loaded && userKey != "" && !strings.HasPrefix(userKey, "\x00idx:") {
++		metadata.User = userKey
++		h.logger.InfoContext(ctx, "[", userKey, "] inbound packet connection to ", metadata.Destination)
+ 	} else {
+ 		h.logger.InfoContext(ctx, "inbound packet connection to ", metadata.Destination)
+ 	}
+diff --git a/protocol/vless/inbound.go b/protocol/vless/inbound.go
+index 99c069c..f501d9e 100644
+--- a/protocol/vless/inbound.go
++++ b/protocol/vless/inbound.go
+@@ -4,6 +4,10 @@ import (
+ 	"context"
+ 	"net"
+ 	"os"
++	"slices"
++	"strings"
++	"sync"
++	"sync/atomic"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/inbound"
+@@ -39,35 +43,71 @@ type Inbound struct {
+ 	router     adapter.ConnectionRouterEx
+ 	logger     logger.ContextLogger
+ 	listener   *listener.Listener
++	userMu     sync.Mutex
+ 	users      []option.VLESSUser
+-	service    *vless.Service[int]
++	service    atomic.Pointer[vless.Service[string]]
+ 	tlsConfig  tls.ServerConfig
+ 	transport  adapter.V2RayServerTransport
+ 	references []string
+ }
+ 
++func vlessUserKey(index int, user option.VLESSUser) string {
++	if user.Name != "" {
++		return user.Name
++	}
++	return "\x00idx:" + F.ToString(index)
++}
++
++func displayVLESSUser(key string) (display string, metadataUser string) {
++	if strings.HasPrefix(key, "\x00idx:") {
++		return strings.TrimPrefix(key, "\x00idx:"), ""
++	}
++	return key, key
++}
++
++func (h *Inbound) buildService(users []option.VLESSUser) *vless.Service[string] {
++	svc := vless.NewService[string](h.logger, adapter.NewUpstreamContextHandler(h.newConnectionEx, h.newPacketConnectionEx))
++	keys := make([]string, len(users))
++	uuids := make([]string, len(users))
++	flows := make([]string, len(users))
++	for i, u := range users {
++		keys[i] = vlessUserKey(i, u)
++		uuids[i] = u.UUID
++		flows[i] = u.Flow
++	}
++	svc.UpdateUsers(keys, uuids, flows)
++	return svc
++}
++
++func (h *Inbound) UpdateUsers(users []option.VLESSUser) {
++	cloned := slices.Clone(users)
++	svc := h.buildService(cloned)
++	h.userMu.Lock()
++	h.users = cloned
++	h.service.Store(svc)
++	h.userMu.Unlock()
++}
++
++func (h *Inbound) Users() []option.VLESSUser {
++	h.userMu.Lock()
++	defer h.userMu.Unlock()
++	return slices.Clone(h.users)
++}
++
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
+ 	inbound := &Inbound{
+ 		Adapter: inbound.NewAdapter(C.TypeVLESS, tag),
+ 		ctx:     ctx,
+ 		router:  uot.NewRouter(router, logger),
+ 		logger:  logger,
+-		users:   options.Users,
++		users:   slices.Clone(options.Users),
+ 	}
+ 	var err error
+ 	inbound.router, err = mux.NewRouterWithOptions(inbound.router, logger, common.PtrValueOrDefault(options.Multiplex))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	service := vless.NewService[int](logger, adapter.NewUpstreamContextHandler(inbound.newConnectionEx, inbound.newPacketConnectionEx))
+-	service.UpdateUsers(common.MapIndexed(inbound.users, func(index int, _ option.VLESSUser) int {
+-		return index
+-	}), common.Map(inbound.users, func(it option.VLESSUser) string {
+-		return it.UUID
+-	}), common.Map(inbound.users, func(it option.VLESSUser) string {
+-		return it.Flow
+-	}))
+-	inbound.service = service
++	inbound.service.Store(inbound.buildService(inbound.users))
+ 	if options.TLS != nil {
+ 		inbound.tlsConfig, err = tls.NewServerWithOptions(tls.ServerOptions{
+ 			Context: ctx,
+@@ -160,7 +200,7 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
+ 		}
+ 		conn = tlsConn
+ 	}
+-	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
++	err := h.service.Load().NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
+ 	if err != nil {
+ 		N.CloseOnHandshakeFailure(conn, onClose, err)
+ 		h.logger.ErrorContext(ctx, E.Cause(err, "process connection from ", metadata.Source))
+@@ -170,16 +210,14 @@ func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
+ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+-	userIndex, loaded := auth.UserFromContext[int](ctx)
++	userKey, loaded := auth.UserFromContext[string](ctx)
+ 	if !loaded {
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
+-	if user == "" {
+-		user = F.ToString(userIndex)
+-	} else {
+-		metadata.User = user
++	user, metaUser := displayVLESSUser(userKey)
++	if metaUser != "" {
++		metadata.User = metaUser
+ 	}
+ 	h.logger.InfoContext(ctx, "[", user, "] inbound connection to ", metadata.Destination)
+ 	h.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+@@ -188,16 +226,14 @@ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata a
+ func (h *Inbound) newPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+-	userIndex, loaded := auth.UserFromContext[int](ctx)
++	userKey, loaded := auth.UserFromContext[string](ctx)
+ 	if !loaded {
+ 		N.CloseOnHandshakeFailure(conn, onClose, os.ErrInvalid)
+ 		return
+ 	}
+-	user := h.users[userIndex].Name
+-	if user == "" {
+-		user = F.ToString(userIndex)
+-	} else {
+-		metadata.User = user
++	user, metaUser := displayVLESSUser(userKey)
++	if metaUser != "" {
++		metadata.User = metaUser
+ 	}
+ 	if metadata.Destination.Fqdn == packetaddr.SeqPacketMagicAddress {
+ 		metadata.Destination = M.Socksaddr{}
+diff --git a/protocol/wireguard/endpoint.go b/protocol/wireguard/endpoint.go
+index 4a70a30..cd07c35 100644
+--- a/protocol/wireguard/endpoint.go
++++ b/protocol/wireguard/endpoint.go
+@@ -186,16 +186,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
+ 		ResolvePeer: func(domain string) ([]netip.Addr, error) {
+ 			return ep.dnsRouter.Lookup(ctx, domain, outboundDialer.(dialer.ResolveDialer).QueryOptions())
+ 		},
+-		Peers: common.Map(options.Peers, func(it option.WireGuardPeer) wireguard.PeerOptions {
+-			return wireguard.PeerOptions{
+-				Endpoint:                    M.ParseSocksaddrHostPort(it.Address, it.Port),
+-				PublicKey:                   it.PublicKey,
+-				PreSharedKey:                it.PreSharedKey,
+-				AllowedIPs:                  it.AllowedIPs,
+-				PersistentKeepaliveInterval: it.PersistentKeepaliveInterval,
+-				Reserved:                    it.Reserved,
+-			}
+-		}),
++		Peers: common.Map(options.Peers, toTransportPeer),
+ 		Workers: options.Workers,
+ 		// lx:begin awg
+ 		// Carry AmneziaWG 2.0 obfuscation params to the transport device. They are
+@@ -212,6 +203,29 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
+ 	return ep, nil
+ }
+ 
++func toTransportPeer(it option.WireGuardPeer) wireguard.PeerOptions {
++	return wireguard.PeerOptions{
++		Endpoint:                    M.ParseSocksaddrHostPort(it.Address, it.Port),
++		PublicKey:                   it.PublicKey,
++		PreSharedKey:                it.PreSharedKey,
++		AllowedIPs:                  it.AllowedIPs,
++		PersistentKeepaliveInterval: it.PersistentKeepaliveInterval,
++		Reserved:                    it.Reserved,
++	}
++}
++
++func (w *Endpoint) AddPeer(peer option.WireGuardPeer) error {
++	return w.endpoint.AddPeer(toTransportPeer(peer))
++}
++
++func (w *Endpoint) RemovePeer(publicKey string) error {
++	return w.endpoint.RemovePeer(publicKey)
++}
++
++func (w *Endpoint) ReplacePeers(peers []option.WireGuardPeer) error {
++	return w.endpoint.ReplacePeers(common.Map(peers, toTransportPeer))
++}
++
+ func (w *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	// lx: SPEC 070 — serialise Start against Close. The daemon releases its
+ 	// service lock while instance.Start() runs (so a stop can interrupt a slow
+diff --git a/transport/v2ray/registry.go b/transport/v2ray/registry.go
+index 42071a9..4d3d309 100644
+--- a/transport/v2ray/registry.go
++++ b/transport/v2ray/registry.go
+@@ -19,6 +19,7 @@ import (
+ 	"github.com/sagernet/sing-box/transport/v2rayhttp"
+ 	"github.com/sagernet/sing-box/transport/v2rayhttpupgrade"
+ 	"github.com/sagernet/sing-box/transport/v2raywebsocket"
++	"github.com/sagernet/sing/common/logger"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+ )
+@@ -27,7 +28,14 @@ import (
+ // V2RayTransportOptions (each transport reads its own sub-options field).
+ type ClientTransportConstructor func(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayTransportOptions, tlsConfig tls.Config) (adapter.V2RayClientTransport, error)
+ 
+-var clientTransportRegistry = make(map[string]ClientTransportConstructor)
++// ServerTransportConstructor builds a server transport from the full
++// V2RayTransportOptions (each transport reads its own sub-options field).
++type ServerTransportConstructor func(ctx context.Context, logger logger.ContextLogger, options option.V2RayTransportOptions, tlsConfig tls.ServerConfig, handler adapter.V2RayServerTransportHandler) (adapter.V2RayServerTransport, error)
++
++var (
++	clientTransportRegistry = make(map[string]ClientTransportConstructor)
++	serverTransportRegistry = make(map[string]ServerTransportConstructor)
++)
+ 
+ // RegisterClient registers a client transport constructor for the given type.
+ // Built-in types are registered below; downstream types (xhttp) register from
+@@ -36,12 +44,23 @@ func RegisterClient(transportType string, constructor ClientTransportConstructor
+ 	clientTransportRegistry[transportType] = constructor
+ }
+ 
++// RegisterServer registers a server transport constructor for the given type.
++func RegisterServer(transportType string, constructor ServerTransportConstructor) {
++	serverTransportRegistry[transportType] = constructor
++}
++
+ // lookupClientTransport returns the constructor for a transport type, if any.
+ func lookupClientTransport(transportType string) (ClientTransportConstructor, bool) {
+ 	constructor, loaded := clientTransportRegistry[transportType]
+ 	return constructor, loaded
+ }
+ 
++// lookupServerTransport returns the server constructor for a transport type, if any.
++func lookupServerTransport(transportType string) (ServerTransportConstructor, bool) {
++	constructor, loaded := serverTransportRegistry[transportType]
++	return constructor, loaded
++}
++
+ func init() {
+ 	RegisterClient(C.V2RayTransportTypeHTTP, func(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayTransportOptions, tlsConfig tls.Config) (adapter.V2RayClientTransport, error) {
+ 		return v2rayhttp.NewClient(ctx, dialer, serverAddr, options.HTTPOptions, tlsConfig)
+@@ -61,4 +80,22 @@ func init() {
+ 	RegisterClient(C.V2RayTransportTypeHTTPUpgrade, func(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayTransportOptions, tlsConfig tls.Config) (adapter.V2RayClientTransport, error) {
+ 		return v2rayhttpupgrade.NewClient(ctx, dialer, serverAddr, options.HTTPUpgradeOptions, tlsConfig)
+ 	})
++	RegisterServer(C.V2RayTransportTypeHTTP, func(ctx context.Context, logger logger.ContextLogger, options option.V2RayTransportOptions, tlsConfig tls.ServerConfig, handler adapter.V2RayServerTransportHandler) (adapter.V2RayServerTransport, error) {
++		return v2rayhttp.NewServer(ctx, logger, options.HTTPOptions, tlsConfig, handler)
++	})
++	RegisterServer(C.V2RayTransportTypeWebsocket, func(ctx context.Context, logger logger.ContextLogger, options option.V2RayTransportOptions, tlsConfig tls.ServerConfig, handler adapter.V2RayServerTransportHandler) (adapter.V2RayServerTransport, error) {
++		return v2raywebsocket.NewServer(ctx, logger, options.WebsocketOptions, tlsConfig, handler)
++	})
++	RegisterServer(C.V2RayTransportTypeQUIC, func(ctx context.Context, logger logger.ContextLogger, options option.V2RayTransportOptions, tlsConfig tls.ServerConfig, handler adapter.V2RayServerTransportHandler) (adapter.V2RayServerTransport, error) {
++		if tlsConfig == nil {
++			return nil, C.ErrTLSRequired
++		}
++		return NewQUICServer(ctx, logger, options.QUICOptions, tlsConfig, handler)
++	})
++	RegisterServer(C.V2RayTransportTypeGRPC, func(ctx context.Context, logger logger.ContextLogger, options option.V2RayTransportOptions, tlsConfig tls.ServerConfig, handler adapter.V2RayServerTransportHandler) (adapter.V2RayServerTransport, error) {
++		return NewGRPCServer(ctx, logger, options.GRPCOptions, tlsConfig, handler)
++	})
++	RegisterServer(C.V2RayTransportTypeHTTPUpgrade, func(ctx context.Context, logger logger.ContextLogger, options option.V2RayTransportOptions, tlsConfig tls.ServerConfig, handler adapter.V2RayServerTransportHandler) (adapter.V2RayServerTransport, error) {
++		return v2rayhttpupgrade.NewServer(ctx, logger, options.HTTPUpgradeOptions, tlsConfig, handler)
++	})
+ }
+diff --git a/transport/v2ray/transport.go b/transport/v2ray/transport.go
+index 74f0958..f3c7977 100644
+--- a/transport/v2ray/transport.go
++++ b/transport/v2ray/transport.go
+@@ -5,11 +5,7 @@ import (
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/common/tls"
+-	C "github.com/sagernet/sing-box/constant"
+ 	"github.com/sagernet/sing-box/option"
+-	"github.com/sagernet/sing-box/transport/v2rayhttp"
+-	"github.com/sagernet/sing-box/transport/v2rayhttpupgrade"
+-	"github.com/sagernet/sing-box/transport/v2raywebsocket"
+ 	E "github.com/sagernet/sing/common/exceptions"
+ 	"github.com/sagernet/sing/common/logger"
+ 	M "github.com/sagernet/sing/common/metadata"
+@@ -25,23 +21,11 @@ func NewServerTransport(ctx context.Context, logger logger.ContextLogger, option
+ 	if options.Type == "" {
+ 		return nil, nil
+ 	}
+-	switch options.Type {
+-	case C.V2RayTransportTypeHTTP:
+-		return v2rayhttp.NewServer(ctx, logger, options.HTTPOptions, tlsConfig, handler)
+-	case C.V2RayTransportTypeWebsocket:
+-		return v2raywebsocket.NewServer(ctx, logger, options.WebsocketOptions, tlsConfig, handler)
+-	case C.V2RayTransportTypeQUIC:
+-		if tlsConfig == nil {
+-			return nil, C.ErrTLSRequired
+-		}
+-		return NewQUICServer(ctx, logger, options.QUICOptions, tlsConfig, handler)
+-	case C.V2RayTransportTypeGRPC:
+-		return NewGRPCServer(ctx, logger, options.GRPCOptions, tlsConfig, handler)
+-	case C.V2RayTransportTypeHTTPUpgrade:
+-		return v2rayhttpupgrade.NewServer(ctx, logger, options.HTTPUpgradeOptions, tlsConfig, handler)
+-	default:
++	constructor, loaded := lookupServerTransport(options.Type)
++	if !loaded {
+ 		return nil, E.New("unknown transport type: " + options.Type)
+ 	}
++	return constructor(ctx, logger, options, tlsConfig, handler)
+ }
+ 
+ func NewClientTransport(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayTransportOptions, tlsConfig tls.Config) (adapter.V2RayClientTransport, error) {
+diff --git a/transport/wireguard/endpoint.go b/transport/wireguard/endpoint.go
+index 344ab2c..da83caa 100644
+--- a/transport/wireguard/endpoint.go
++++ b/transport/wireguard/endpoint.go
+@@ -8,6 +8,7 @@ import (
+ 	"net"
+ 	"net/netip"
+ 	"os"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -32,6 +33,7 @@ import (
+ 
+ type Endpoint struct {
+ 	options        EndpointOptions
++	peerMu         sync.Mutex
+ 	peers          []peerConfig
+ 	ipcConf        string
+ 	allowedAddress []netip.Prefix
+@@ -107,41 +109,9 @@ func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
+ 	// lx:end awg
+ 	var peers []peerConfig
+ 	for peerIndex, rawPeer := range options.Peers {
+-		// lx: awg — the keepalive is a spec string ("N" / "min-max" / "");
+-		// the range form is AWG 3.x and tag-gated like the other AWG fields.
+-		keepalive, err := awgKeepaliveSpec(rawPeer.PersistentKeepaliveInterval)
++		peer, err := buildPeerConfig(peerIndex, rawPeer)
+ 		if err != nil {
+-			return nil, E.Cause(err, "persistent_keepalive_interval for peer ", peerIndex)
+-		}
+-		peer := peerConfig{
+-			allowedIPs: rawPeer.AllowedIPs,
+-			keepalive:  keepalive,
+-		}
+-		if rawPeer.Endpoint.Addr.IsValid() {
+-			peer.endpoint = rawPeer.Endpoint.AddrPort()
+-		} else if rawPeer.Endpoint.IsDomain() {
+-			peer.destination = rawPeer.Endpoint
+-		}
+-		publicKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.PublicKey)
+-		if err != nil {
+-			return nil, E.Cause(err, "decode public key for peer ", peerIndex)
+-		}
+-		peer.publicKeyHex = hex.EncodeToString(publicKeyBytes)
+-		if rawPeer.PreSharedKey != "" {
+-			preSharedKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.PreSharedKey)
+-			if err != nil {
+-				return nil, E.Cause(err, "decode pre shared key for peer ", peerIndex)
+-			}
+-			peer.preSharedKeyHex = hex.EncodeToString(preSharedKeyBytes)
+-		}
+-		if len(rawPeer.AllowedIPs) == 0 {
+-			return nil, E.New("missing allowed ips for peer ", peerIndex)
+-		}
+-		if len(rawPeer.Reserved) > 0 {
+-			if len(rawPeer.Reserved) != 3 {
+-				return nil, E.New("invalid reserved value for peer ", peerIndex, ", required 3 bytes, got ", len(rawPeer.Reserved))
+-			}
+-			copy(peer.reserved[:], rawPeer.Reserved[:])
++			return nil, err
+ 		}
+ 		peers = append(peers, peer)
+ 	}
+@@ -286,7 +256,10 @@ func (e *Endpoint) TornDown() bool {
+ // lx:end idle-suspend
+ 
+ func (e *Endpoint) Start(postStart bool) error {
+-	hasDomainPeer := common.Any(e.peers, func(peer peerConfig) bool {
++	e.peerMu.Lock()
++	peersSnapshot := slices.Clone(e.peers)
++	e.peerMu.Unlock()
++	hasDomainPeer := common.Any(peersSnapshot, func(peer peerConfig) bool {
+ 		return peer.destination.IsDomain()
+ 	})
+ 	if postStart != hasDomainPeer {
+@@ -299,7 +272,7 @@ func (e *Endpoint) Start(postStart bool) error {
+ 	if isUDPListener {
+ 		listenerControl, egressEnabled := udpListener.UDPListenerControl()
+ 		standardBind := conn.NewStdNetBind(listenerControl).(*conn.StdNetBind)
+-		if e.options.ListenPort == 0 && len(e.peers) == 1 && e.peers[0].endpoint.IsValid() {
++		if e.options.ListenPort == 0 && len(peersSnapshot) == 1 && peersSnapshot[0].endpoint.IsValid() {
+ 			standardBind.SetSinglePeerMode()
+ 			e.connectStandardBind(standardBind) // lx: SPEC 160 — lx.wg.connected_socket
+ 		}
+@@ -335,18 +308,18 @@ func (e *Endpoint) Start(postStart bool) error {
+ 			destination = M.Socksaddr{Addr: netip.IPv4Unspecified()}
+ 			reserved    [3]uint8
+ 		)
+-		if len(e.peers) == 1 {
+-			reserved = e.peers[0].reserved
+-			if e.peers[0].endpoint.IsValid() {
+-				destination = M.SocksaddrFromNetIP(e.peers[0].endpoint)
++		if len(peersSnapshot) == 1 {
++			reserved = peersSnapshot[0].reserved
++			if peersSnapshot[0].endpoint.IsValid() {
++				destination = M.SocksaddrFromNetIP(peersSnapshot[0].endpoint)
+ 			}
+ 		}
+ 		clientBind := NewClientBind(e.options.Context, e.options.Logger, e.options.Dialer, destination, reserved)
+ 		bind = clientBind
+ 		burstPath = clientBind.Path
+ 	}
+-	if isUDPListener || len(e.peers) > 1 {
+-		for _, peer := range e.peers {
++	if isUDPListener || len(peersSnapshot) > 1 {
++		for _, peer := range peersSnapshot {
+ 			if peer.endpoint.IsValid() && peer.reserved != [3]uint8{} {
+ 				bind.SetReservedForEndpoint(peer.endpoint, peer.reserved)
+ 			}
+@@ -385,7 +358,8 @@ func (e *Endpoint) Start(postStart bool) error {
+ 	}
+ 	e.tunDevice.SetDevice(wgDevice)
+ 	domainPeers := make(map[device.NoisePublicKey]*peerConfig)
+-	for peerIndex, peer := range e.peers {
++	for peerIndex := range peersSnapshot {
++		peer := &peersSnapshot[peerIndex]
+ 		if !peer.destination.IsDomain() {
+ 			continue
+ 		}
+@@ -395,7 +369,7 @@ func (e *Endpoint) Start(postStart bool) error {
+ 			wgDevice.Close()
+ 			return E.Cause(err, "decode public key for peer ", peerIndex)
+ 		}
+-		domainPeers[publicKey] = &e.peers[peerIndex]
++		domainPeers[publicKey] = peer
+ 	}
+ 	if len(domainPeers) > 0 {
+ 		wgDevice.SetEndpointResolverFunc(func(publicKey device.NoisePublicKey) ([]conn.Endpoint, error) {
+@@ -424,7 +398,7 @@ func (e *Endpoint) Start(postStart bool) error {
+ 	}
+ 	var ipcConf strings.Builder
+ 	ipcConf.WriteString(e.ipcConf)
+-	for _, peer := range e.peers {
++	for _, peer := range peersSnapshot {
+ 		ipcConf.WriteString(peer.GenerateIpcLines())
+ 	}
+ 	err = wgDevice.IpcSet(ipcConf.String())
+@@ -680,3 +654,169 @@ func (c peerConfig) GenerateIpcLines() string {
+ 	}
+ 	return ipcLines.String()
+ }
++
++func (c peerConfig) generateIpcLinesForUpdate() string {
++	var ipcLines strings.Builder
++	ipcLines.WriteString("public_key=" + c.publicKeyHex)
++	if c.endpoint.IsValid() {
++		ipcLines.WriteString("\nendpoint=" + c.endpoint.String())
++	}
++	if c.preSharedKeyHex != "" {
++		ipcLines.WriteString("\npreshared_key=" + c.preSharedKeyHex)
++	}
++	ipcLines.WriteString("\nreplace_allowed_ips=true")
++	for _, allowedIP := range c.allowedIPs {
++		ipcLines.WriteString("\nallowed_ip=" + allowedIP.String())
++	}
++	if c.keepalive != "" {
++		ipcLines.WriteString("\npersistent_keepalive_interval=" + c.keepalive)
++	}
++	ipcLines.WriteString("\n")
++	return ipcLines.String()
++}
++
++func buildPeerConfig(peerIndex int, rawPeer PeerOptions) (peerConfig, error) {
++	// lx: awg — the keepalive is a spec string ("N" / "min-max" / "");
++	// the range form is AWG 3.x and tag-gated like the other AWG fields.
++	keepalive, err := awgKeepaliveSpec(rawPeer.PersistentKeepaliveInterval)
++	if err != nil {
++		return peerConfig{}, E.Cause(err, "persistent_keepalive_interval for peer ", peerIndex)
++	}
++	peer := peerConfig{
++		allowedIPs: slices.Clone(rawPeer.AllowedIPs),
++		keepalive:  keepalive,
++	}
++	if rawPeer.Endpoint.Addr.IsValid() {
++		peer.endpoint = rawPeer.Endpoint.AddrPort()
++	} else if rawPeer.Endpoint.IsDomain() {
++		peer.destination = rawPeer.Endpoint
++	}
++	publicKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.PublicKey)
++	if err != nil {
++		return peerConfig{}, E.Cause(err, "decode public key for peer ", peerIndex)
++	}
++	if len(publicKeyBytes) != 32 {
++		return peerConfig{}, E.New("invalid public key length for peer ", peerIndex)
++	}
++	peer.publicKeyHex = hex.EncodeToString(publicKeyBytes)
++	if rawPeer.PreSharedKey != "" {
++		preSharedKeyBytes, err := base64.StdEncoding.DecodeString(rawPeer.PreSharedKey)
++		if err != nil {
++			return peerConfig{}, E.Cause(err, "decode pre shared key for peer ", peerIndex)
++		}
++		if len(preSharedKeyBytes) != 32 {
++			return peerConfig{}, E.New("invalid pre shared key length for peer ", peerIndex)
++		}
++		peer.preSharedKeyHex = hex.EncodeToString(preSharedKeyBytes)
++	}
++	if len(rawPeer.AllowedIPs) == 0 {
++		return peerConfig{}, E.New("missing allowed ips for peer ", peerIndex)
++	}
++	if len(rawPeer.Reserved) > 0 {
++		if len(rawPeer.Reserved) != 3 {
++			return peerConfig{}, E.New("invalid reserved value for peer ", peerIndex, ", required 3 bytes, got ", len(rawPeer.Reserved))
++		}
++		copy(peer.reserved[:], rawPeer.Reserved[:])
++	}
++	return peer, nil
++}
++
++func (e *Endpoint) AddPeer(rawPeer PeerOptions) error {
++	pc, err := buildPeerConfig(0, rawPeer)
++	if err != nil {
++		return err
++	}
++	e.peerMu.Lock()
++	defer e.peerMu.Unlock()
++	replaced := false
++	for i := range e.peers {
++		if e.peers[i].publicKeyHex == pc.publicKeyHex {
++			e.peers[i] = pc
++			replaced = true
++			break
++		}
++	}
++	if !replaced {
++		e.peers = append(e.peers, pc)
++	}
++	if wgDevice := e.loadDevice(); wgDevice != nil {
++		if err := wgDevice.IpcSet(pc.generateIpcLinesForUpdate()); err != nil {
++			return E.Cause(err, "add wireguard peer")
++		}
++	}
++	return nil
++}
++
++func (e *Endpoint) RemovePeer(publicKeyBase64 string) error {
++	publicKeyBytes, err := base64.StdEncoding.DecodeString(publicKeyBase64)
++	if err != nil {
++		return E.Cause(err, "decode public key")
++	}
++	if len(publicKeyBytes) != 32 {
++		return E.New("invalid public key length")
++	}
++	publicKeyHex := hex.EncodeToString(publicKeyBytes)
++	e.peerMu.Lock()
++	defer e.peerMu.Unlock()
++	e.peers = slices.DeleteFunc(e.peers, func(p peerConfig) bool {
++		return p.publicKeyHex == publicKeyHex
++	})
++	if wgDevice := e.loadDevice(); wgDevice != nil {
++		if err := wgDevice.IpcSet("public_key=" + publicKeyHex + "\nremove=true\n"); err != nil {
++			return E.Cause(err, "remove wireguard peer")
++		}
++	}
++	return nil
++}
++
++func peerConfigEqual(a, b peerConfig) bool {
++	return a.publicKeyHex == b.publicKeyHex &&
++		a.endpoint == b.endpoint &&
++		a.destination == b.destination &&
++		a.preSharedKeyHex == b.preSharedKeyHex &&
++		a.keepalive == b.keepalive &&
++		a.reserved == b.reserved &&
++		slices.Equal(a.allowedIPs, b.allowedIPs)
++}
++
++func (e *Endpoint) ReplacePeers(rawPeers []PeerOptions) error {
++	peers := make([]peerConfig, 0, len(rawPeers))
++	for i, rawPeer := range rawPeers {
++		pc, err := buildPeerConfig(i, rawPeer)
++		if err != nil {
++			return err
++		}
++		peers = append(peers, pc)
++	}
++	e.peerMu.Lock()
++	defer e.peerMu.Unlock()
++	oldByKey := make(map[string]peerConfig, len(e.peers))
++	for _, p := range e.peers {
++		oldByKey[p.publicKeyHex] = p
++	}
++	newByKey := make(map[string]peerConfig, len(peers))
++	for _, p := range peers {
++		newByKey[p.publicKeyHex] = p
++	}
++	var ipc strings.Builder
++	for _, oldPeer := range e.peers {
++		if _, keep := newByKey[oldPeer.publicKeyHex]; !keep {
++			ipc.WriteString("public_key=" + oldPeer.publicKeyHex + "\nremove=true\n")
++		}
++	}
++	for _, newPeer := range peers {
++		oldPeer, existed := oldByKey[newPeer.publicKeyHex]
++		if !existed || !peerConfigEqual(oldPeer, newPeer) {
++			ipc.WriteString(newPeer.generateIpcLinesForUpdate())
++		}
++	}
++	e.peers = peers
++	if ipc.Len() > 0 {
++		if wgDevice := e.loadDevice(); wgDevice != nil {
++			if err := wgDevice.IpcSet(ipc.String()); err != nil {
++				return E.Cause(err, "replace wireguard peers")
++			}
++		}
++	}
++	return nil
++}

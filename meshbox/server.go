@@ -643,3 +643,146 @@ func pickFreeUDPPort(host string) (uint16, error) {
 	_ = pc.Close()
 	return uint16(port), nil //nolint:gosec // port from net.UDPAddr
 }
+
+// RoutingUpdate is one routing transaction on a running server (see
+// ApplyRouting). Outbounds and rules are sing-box JSON objects.
+type RoutingUpdate struct {
+	// Outbounds are created and started first. Their tags must not exist yet:
+	// a changed outbound is installed under a new tag and the old one is
+	// named in Remove. A group (urltest) comes after its members.
+	Outbounds []json.RawMessage
+	// Rules, when not nil, replace the whole route rule list in one step. Rules
+	// must reference only outbounds that exist after Outbounds were created,
+	// and must keep the reject rules that guard the outbounds.
+	Rules []json.RawMessage
+	// Remove names the outbound tags to retire after the rules were swapped.
+	// Live sessions routed through them are closed first. Groups come before
+	// their members.
+	Remove []string
+}
+
+type outboundManagerCtrl interface {
+	StartOutbound(tag string) error
+	Remove(tag string) error
+}
+
+type routeRulesReplacer interface {
+	ReplaceRules(rules []option.Rule) error
+}
+
+// ApplyRouting applies u to the running server without restarting the box.
+// Order: create and start the new outbounds, parse and validate the new rules
+// and start them, swap the rules in one step, close the live sessions routed
+// through the removed outbounds, then remove those outbounds. Any error before
+// the swap rolls back the new outbounds and leaves the previous routing in
+// force; an error while removing old outbounds is reported after the new
+// routing is already in effect (the removal can be retried by the caller).
+func (s *Server) ApplyRouting(u RoutingUpdate) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("meshbox: server is closed")
+	}
+	ctx := s.box.Context()
+	outCtrl, ok := s.box.Outbound().(outboundManagerCtrl)
+	if !ok {
+		return errors.New("meshbox: outbound manager does not support online routing")
+	}
+	router := s.box.Router()
+	ruleCtrl, ok := router.(routeRulesReplacer)
+	if !ok && u.Rules != nil {
+		return errors.New("meshbox: router does not support online rule replacement")
+	}
+
+	// Validate everything that has no side effect first.
+	newTags := make(map[string]bool, len(u.Outbounds))
+	parsed := make([]option.Outbound, 0, len(u.Outbounds))
+	for _, raw := range u.Outbounds {
+		o, err := ParseOutbound(ctx, raw)
+		if err != nil {
+			return fmt.Errorf("meshbox: parse outbound: %w", err)
+		}
+		if o.Tag == "" {
+			return errors.New("meshbox: outbound tag is required")
+		}
+		if newTags[o.Tag] {
+			return fmt.Errorf("meshbox: duplicate outbound tag %q", o.Tag)
+		}
+		if _, exists := s.box.Outbound().Outbound(o.Tag); exists {
+			return fmt.Errorf("meshbox: outbound tag %q already exists", o.Tag)
+		}
+		newTags[o.Tag] = true
+		parsed = append(parsed, o)
+	}
+	var rules []option.Rule
+	if u.Rules != nil {
+		rules = make([]option.Rule, 0, len(u.Rules))
+		for _, raw := range u.Rules {
+			r, err := sjson.UnmarshalExtendedContext[option.Rule](ctx, raw)
+			if err != nil {
+				return fmt.Errorf("meshbox: parse route rule: %w", err)
+			}
+			rules = append(rules, r)
+		}
+	}
+	removed := make(map[string]struct{}, len(u.Remove))
+	for _, tag := range u.Remove {
+		if _, exists := s.box.Outbound().Outbound(tag); !exists {
+			return fmt.Errorf("meshbox: unknown outbound %q", tag)
+		}
+		if _, dup := removed[tag]; dup {
+			return fmt.Errorf("meshbox: duplicate removal of outbound %q", tag)
+		}
+		removed[tag] = struct{}{}
+	}
+
+	// 1. Create and start the new outbounds; roll back on any failure.
+	var created []string
+	rollback := func() {
+		for i := len(created) - 1; i >= 0; i-- {
+			_ = outCtrl.Remove(created[i])
+		}
+	}
+	for _, o := range parsed {
+		logger := s.box.box.LogFactory().NewLogger(fmt.Sprintf("outbound/%s[%s]", o.Type, o.Tag))
+		if err := s.box.Outbound().Create(ctx, router, logger, o.Tag, o.Type, o.Options); err != nil {
+			rollback()
+			return fmt.Errorf("meshbox: create outbound %q: %w", o.Tag, err)
+		}
+		created = append(created, o.Tag)
+		if err := outCtrl.StartOutbound(o.Tag); err != nil {
+			rollback()
+			return fmt.Errorf("meshbox: start outbound %q: %w", o.Tag, err)
+		}
+	}
+
+	// 2. Swap the rules in one step (validated and started by the router).
+	if rules != nil {
+		if err := ruleCtrl.ReplaceRules(rules); err != nil {
+			rollback()
+			return fmt.Errorf("meshbox: replace route rules: %w", err)
+		}
+	}
+
+	// 3. Close the sessions routed through the outbounds being retired.
+	s.tracker.killOutbounds(removed)
+
+	// 4. Remove the old outbounds, retrying those still referenced by a group
+	// that is removed later in the pass.
+	pending := slices.Clone(u.Remove)
+	var lastErr error
+	for len(pending) > 0 {
+		var next []string
+		for _, tag := range pending {
+			if err := outCtrl.Remove(tag); err != nil {
+				lastErr = err
+				next = append(next, tag)
+			}
+		}
+		if len(next) == len(pending) {
+			return fmt.Errorf("meshbox: new routing applied, but removing outbounds failed: %w", lastErr)
+		}
+		pending = next
+	}
+	return nil
+}

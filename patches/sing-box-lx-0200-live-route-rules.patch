@@ -1,0 +1,485 @@
+diff --git a/route/router.go b/route/router.go
+--- a/route/router.go
++++ b/route/router.go
+@@ -43,7 +43,8 @@
+ 	connection                   adapter.ConnectionManager
+ 	network                      adapter.NetworkManager
+ 	httpClientManager            adapter.HTTPClientManager
+-	rules                        []adapter.Rule
++	table                        atomic.Pointer[ruleTable] // lx: live route rules, see route/rules_live.go
++	ruleSwapMu                   sync.Mutex
+ 	needFindProcess              bool
+ 	ruleSetNeedFindProcess       atomic.Bool
+ 	ruleSetNeedFindProcessAccess sync.Mutex
+@@ -92,7 +93,6 @@
+ 	// loop can spawn while a transport dial hangs (dead detour).
+ 	dnsHijackSem *semaphore.Weighted
+ 	// lx:end dns-hijack-async
+-	ruleHits []atomic.Uint64 // lx: SPEC 167 — one match counter per route.rules entry
+ }
+ 
+ func NewRouter(ctx context.Context, logFactory log.Factory, options option.RouteOptions, dnsOptions option.DNSOptions) *Router {
+@@ -107,7 +107,6 @@
+ 		connection:           service.FromContext[adapter.ConnectionManager](ctx),
+ 		network:              service.FromContext[adapter.NetworkManager](ctx),
+ 		httpClientManager:    service.FromContext[adapter.HTTPClientManager](ctx),
+-		rules:                make([]adapter.Rule, 0, len(options.Rules)),
+ 		ruleSetMap:           make(map[string]adapter.RuleSet),
+ 		needFindProcess:      hasRule(options.Rules, isProcessRule) || hasDNSRule(dnsOptions.Rules, isProcessDNSRule) || options.FindProcess || C.IsAndroid && platformInterface != nil,
+ 		needFindNeighbor:     hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor,
+@@ -126,6 +125,7 @@
+ }
+ 
+ func (r *Router) Initialize(rules []option.Rule, ruleSets []option.RuleSet) error {
++	built := make([]adapter.Rule, 0, len(rules))
+ 	for i, options := range rules {
+ 		err := R.ValidateNoNestedRuleActions(options)
+ 		if err != nil {
+@@ -135,9 +135,9 @@
+ 		if err != nil {
+ 			return E.Cause(err, "parse rule[", i, "]")
+ 		}
+-		r.rules = append(r.rules, rule)
+-	}
+-	r.initRuleHits() // lx: SPEC 167
++		built = append(built, rule)
++	}
++	r.table.Store(newRuleTable(built)) // lx: SPEC 167 hit counters live in the table
+ 	for i, options := range ruleSets {
+ 		for _, tag := range options.Tag {
+ 			if _, exists := r.ruleSetMap[tag]; exists {
+@@ -158,7 +158,11 @@
+ }
+ 
+ func (r *Router) ValidateRuleActions() error {
+-	for i, rule := range r.rules {
++	return r.validateRules(r.loadRules().rules)
++}
++
++func (r *Router) validateRules(rules []adapter.Rule) error {
++	for i, rule := range rules {
+ 		var outboundTag, serverTag string
+ 		switch action := rule.Action().(type) {
+ 		case *R.RuleActionRoute:
+@@ -283,8 +287,10 @@
+ 			processCache.SetLifetime(200 * time.Millisecond)
+ 			r.processCache = processCache
+ 		}
+-		for i, rule := range r.rules {
+-			scope.Add(rule.Close)
++		// lx: rules are closed once, by whichever table was current last (a swap
++		// closes the table it replaces, see route/rules_live.go).
++		scope.Add(func() error { return r.closeRuleTable(r.loadRules()) })
++		for i, rule := range r.loadRules().rules {
+ 			monitor.Start("initialize rule[", i, "]")
+ 			err := rule.Start()
+ 			monitor.Finish()
+@@ -319,7 +325,7 @@
+ }
+ 
+ func (r *Router) Rules() []adapter.Rule {
+-	return r.rules
++	return r.loadRules().rules
+ }
+ 
+ func (r *Router) AppendTracker(tracker adapter.ConnectionTracker) {
+diff --git a/route/route.go b/route/route.go
+--- a/route/route.go
++++ b/route/route.go
+@@ -122,7 +122,8 @@
+ 	if deadline.NeedAdditionalReadDeadline(conn) {
+ 		conn = deadline.NewConn(conn)
+ 	}
+-	selectedRule, _, buffers, _, err := r.matchRule(ctx, &metadata, conn, nil)
++	rules := r.loadRules()
++	selectedRule, _, buffers, _, err := r.matchRule(rules, ctx, &metadata, conn, nil)
+ 	if err != nil {
+ 		buf.ReleaseMulti(buffers)
+ 		return err
+@@ -163,7 +164,7 @@
+ 	}
+ 	if selectedRule == nil {
+ 		selectedOutbound = r.outbound.Default()
+-		r.countRuleHit(ctx, len(r.rules)) // lx: SPEC 167 — final
++		r.countRuleHit(ctx, rules, len(rules.rules)) // lx: SPEC 167 — final
+ 	}
+ 	chain, err := resolveOutboundLx(selectedOutbound, N.NetworkTCP) // lx: a urltest group picks its node per connection
+ 	if err != nil {
+@@ -294,7 +295,8 @@
+ 		r.searchProcessInfo(ctx, &metadata)
+ 		return r.hijackDNSPacket(ctx, conn, nil, metadata, onClose)
+ 	}
+-	selectedRule, _, _, packetBuffers, err := r.matchRule(ctx, &metadata, nil, conn)
++	rules := r.loadRules()
++	selectedRule, _, _, packetBuffers, err := r.matchRule(rules, ctx, &metadata, nil, conn)
+ 	if err != nil {
+ 		N.ReleaseMultiPacketBuffer(packetBuffers)
+ 		return err
+@@ -332,7 +334,7 @@
+ 	}
+ 	if selectedRule == nil || selectReturn {
+ 		selectedOutbound = r.outbound.Default()
+-		r.countRuleHit(ctx, len(r.rules)) // lx: SPEC 167 — final
++		r.countRuleHit(ctx, rules, len(rules.rules)) // lx: SPEC 167 — final
+ 	}
+ 	chain, err := resolveOutboundLx(selectedOutbound, N.NetworkUDP) // lx: a urltest group picks its node per connection
+ 	if err != nil {
+@@ -375,7 +377,8 @@
+ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) (lxResult adapter.PreMatchResult) { // lx: SPEC 167 — named result
+ 	// lx:begin SPEC 167
+ 	lxRuleIndex := -1
+-	defer func() { r.countPreMatchHit(&metadata, lxRuleIndex, lxResult) }()
++	rules := r.loadRules()
++	defer func() { r.countPreMatchHit(&metadata, rules, lxRuleIndex, lxResult) }()
+ 	// lx:end SPEC 167
+ 	ctx := log.ContextWithNewID(r.ctx)
+ 	metadata.PreMatch = true
+@@ -385,7 +388,7 @@
+ 	if err != nil {
+ 		return continueResult
+ 	}
+-	for currentRuleIndex, currentRule := range r.rules {
++	for currentRuleIndex, currentRule := range rules.rules {
+ 		metadata.ResetRuleCache()
+ 		if !currentRule.Match(&metadata) {
+ 			continue
+@@ -482,7 +485,7 @@
+ 			return continueResult
+ 		}
+ 	}
+-	lxRuleIndex = len(r.rules) // lx: SPEC 167 — the final outbound counts after the rules
++	lxRuleIndex = len(rules.rules) // lx: SPEC 167 — the final outbound counts after the rules
+ 	return r.preMatchFlow(ctx, &metadata, packetDestination, nil, "")
+ }
+ 
+@@ -647,6 +650,7 @@
+ }
+ 
+ func (r *Router) matchRule(
++	rules *ruleTable,
+ 	ctx context.Context, metadata *adapter.InboundContext,
+ 	inputConn net.Conn, inputPacketConn N.PacketConn,
+ ) (
+@@ -659,12 +663,12 @@
+ 	}
+ 
+ match:
+-	for currentRuleIndex, currentRule := range r.rules {
++	for currentRuleIndex, currentRule := range rules.rules {
+ 		metadata.ResetRuleCache()
+ 		if !currentRule.Match(metadata) {
+ 			continue
+ 		}
+-		r.countRuleHit(ctx, currentRuleIndex) // lx: SPEC 167
++		r.countRuleHit(ctx, rules, currentRuleIndex) // lx: SPEC 167
+ 		ruleDescription := currentRule.String()
+ 		if ruleDescription != "" {
+ 			r.logger.DebugContext(ctx, "match[", currentRuleIndex, "] ", currentRule, " => ", currentRule.Action())
+diff --git a/route/reachability_lx.go b/route/reachability_lx.go
+--- a/route/reachability_lx.go
++++ b/route/reachability_lx.go
+@@ -92,7 +92,7 @@
+ 	if def := r.outbound.Default(); def != nil {
+ 		seeds = append(seeds, def.Tag())
+ 	}
+-	for _, rule := range r.rules {
++	for _, rule := range r.loadRules().rules {
+ 		seeds = append(seeds, ruleOutboundTags(rule)...)
+ 	}
+ 	// A DNS-server detour is dialable at any moment (every resolution goes
+diff --git a/route/rule_hits_lx.go b/route/rule_hits_lx.go
+--- a/route/rule_hits_lx.go
++++ b/route/rule_hits_lx.go
+@@ -4,7 +4,6 @@
+ 
+ import (
+ 	"context"
+-	"sync/atomic"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/common/lxtrace"
+@@ -13,23 +12,19 @@
+ )
+ 
+ // lx: SPEC 167 — per-rule match counters for GetRules. One counter per entry of
+-// route.rules, allocated once in Initialize; the hot path is a bounds check and an
++// route.rules of the table, allocated with the table; the hot path is a bounds check and an
+ // atomic add, no lock and no allocation. Counters live as long as the router, so a
+ // restart or a config reload starts from zero.
+-
+-func (r *Router) initRuleHits() {
+-	r.ruleHits = make([]atomic.Uint64, len(r.rules)+1)
+-}
+ 
+ // countRuleHit counts a match of route.rules[index] in the main matching loop
+ // (rule П1), or of the final outbound at index len(route.rules) (П7).
+ // Connections of a connection test (SPEC 139) carry a trace and are not counted
+ // (П5).
+-func (r *Router) countRuleHit(ctx context.Context, index int) {
+-	if uint(index) >= uint(len(r.ruleHits)) || lxtrace.From(ctx) != nil {
++func (r *Router) countRuleHit(ctx context.Context, t *ruleTable, index int) {
++	if uint(index) >= uint(len(t.hits)) || lxtrace.From(ctx) != nil {
+ 		return
+ 	}
+-	r.ruleHits[index].Add(1)
++	t.hits[index].Add(1)
+ }
+ 
+ // countPreMatchHit counts the rule, or the final outbound, that gave a TUN flow
+@@ -44,8 +39,8 @@
+ // packet the queue sends on into the TUN is judged and counted there again, so the
+ // queue counts only what never reaches it — drop, a TCP reject (answered with a
+ // reset) and bypass (routed around the TUN, port or not).
+-func (r *Router) countPreMatchHit(metadata *adapter.InboundContext, index int, result adapter.PreMatchResult) {
+-	if uint(index) >= uint(len(r.ruleHits)) {
++func (r *Router) countPreMatchHit(metadata *adapter.InboundContext, t *ruleTable, index int, result adapter.PreMatchResult) {
++	if uint(index) >= uint(len(t.hits)) {
+ 		return
+ 	}
+ 	if metadata.PreMatchQueueLx {
+@@ -58,7 +53,7 @@
+ 		default:
+ 			return
+ 		}
+-		r.ruleHits[index].Add(1)
++		t.hits[index].Add(1)
+ 		return
+ 	}
+ 	switch result.Action {
+@@ -70,15 +65,16 @@
+ 	default:
+ 		return
+ 	}
+-	r.ruleHits[index].Add(1)
++	t.hits[index].Add(1)
+ }
+ 
+ // RuleHits returns a snapshot of the counters, one per entry of route.rules in
+ // config order, then the final outbound.
+ func (r *Router) RuleHits() []uint64 {
+-	hits := make([]uint64, len(r.ruleHits))
+-	for i := range r.ruleHits {
+-		hits[i] = r.ruleHits[i].Load()
++	t := r.loadRules()
++	hits := make([]uint64, len(t.hits))
++	for i := range t.hits {
++		hits[i] = t.hits[i].Load()
+ 	}
+ 	return hits
+ }
+diff --git a/route/rule_hits_stub_lx.go b/route/rule_hits_stub_lx.go
+--- a/route/rule_hits_stub_lx.go
++++ b/route/rule_hits_stub_lx.go
+@@ -11,11 +11,9 @@
+ // lx: SPEC 167 — without with_lx_command nothing reads the counters, so nothing
+ // counts: the hooks are empty and the router costs what upstream's does.
+ 
+-func (r *Router) initRuleHits() {}
++func (r *Router) countRuleHit(ctx context.Context, t *ruleTable, index int) {}
+ 
+-func (r *Router) countRuleHit(ctx context.Context, index int) {}
+-
+-func (r *Router) countPreMatchHit(metadata *adapter.InboundContext, index int, result adapter.PreMatchResult) {
++func (r *Router) countPreMatchHit(metadata *adapter.InboundContext, t *ruleTable, index int, result adapter.PreMatchResult) {
+ }
+ 
+ func (r *Router) RuleHits() []uint64 { return nil }
+diff --git a/route/rule_hits_lx_test.go b/route/rule_hits_lx_test.go
+--- a/route/rule_hits_lx_test.go
++++ b/route/rule_hits_lx_test.go
+@@ -30,13 +30,13 @@
+ }
+ 
+ func TestRuleHits_NoAllocation_LX(t *testing.T) {
+-	r := &Router{rules: make([]adapter.Rule, 8)}
+-	r.initRuleHits()
++	r := &Router{}
++	r.table.Store(newRuleTable(make([]adapter.Rule, 8)))
+ 	ctx := benchContext()
+ 	metadata := &adapter.InboundContext{}
+ 	allocs := testing.AllocsPerRun(1000, func() {
+-		r.countRuleHit(ctx, 3)
+-		r.countPreMatchHit(metadata, 4, adapter.PreMatchResult{Action: adapter.PreMatchReject})
++		r.countRuleHit(ctx, r.loadRules(), 3)
++		r.countPreMatchHit(metadata, r.loadRules(), 4, adapter.PreMatchResult{Action: adapter.PreMatchReject})
+ 	})
+ 	if allocs != 0 {
+ 		t.Fatalf("a counted match allocates: %v", allocs)
+@@ -71,10 +71,10 @@
+ 	}
+ 	for _, tc := range cases {
+ 		t.Run(tc.name, func(t *testing.T) {
+-			r := &Router{rules: make([]adapter.Rule, 2)}
+-			r.initRuleHits()
+-			r.countPreMatchHit(&adapter.InboundContext{}, 1, tc.result)
+-			r.countPreMatchHit(&adapter.InboundContext{}, -1, tc.result)
++			r := &Router{}
++			r.table.Store(newRuleTable(make([]adapter.Rule, 2)))
++			r.countPreMatchHit(&adapter.InboundContext{}, r.loadRules(), 1, tc.result)
++			r.countPreMatchHit(&adapter.InboundContext{}, r.loadRules(), -1, tc.result)
+ 			if hits := r.RuleHits(); hits[0] != 0 || hits[1] != tc.want {
+ 				t.Fatalf("hits = %v, want [0 %d]", hits, tc.want)
+ 			}
+@@ -104,9 +104,9 @@
+ 	}
+ 	for _, tc := range cases {
+ 		t.Run(tc.name, func(t *testing.T) {
+-			r := &Router{rules: make([]adapter.Rule, 1)}
+-			r.initRuleHits()
+-			r.countPreMatchHit(&adapter.InboundContext{Network: tc.network, PreMatchQueueLx: true}, 1, tc.result)
++			r := &Router{}
++			r.table.Store(newRuleTable(make([]adapter.Rule, 1)))
++			r.countPreMatchHit(&adapter.InboundContext{Network: tc.network, PreMatchQueueLx: true}, r.loadRules(), 1, tc.result)
+ 			if hits := r.RuleHits(); hits[0] != 0 || hits[1] != tc.want {
+ 				t.Fatalf("hits = %v, want [0 %d]", hits, tc.want)
+ 			}
+@@ -117,25 +117,25 @@
+ type ruleHitsStubOutbound struct{ adapter.Outbound }
+ 
+ func BenchmarkRuleHit_LX(b *testing.B) {
+-	r := &Router{rules: make([]adapter.Rule, 8)}
+-	r.initRuleHits()
++	r := &Router{}
++	r.table.Store(newRuleTable(make([]adapter.Rule, 8)))
+ 	ctx := benchContext()
+ 	b.ReportAllocs()
+ 	b.ResetTimer()
+ 	for i := 0; i < b.N; i++ {
+-		r.countRuleHit(ctx, i&7)
++		r.countRuleHit(ctx, r.loadRules(), i&7)
+ 	}
+ }
+ 
+ // All cores hit the same rule — the worst case for the shared cache line.
+ func BenchmarkRuleHitParallel_LX(b *testing.B) {
+-	r := &Router{rules: make([]adapter.Rule, 8)}
+-	r.initRuleHits()
++	r := &Router{}
++	r.table.Store(newRuleTable(make([]adapter.Rule, 8)))
+ 	ctx := benchContext()
+ 	b.ReportAllocs()
+ 	b.RunParallel(func(pb *testing.PB) {
+ 		for pb.Next() {
+-			r.countRuleHit(ctx, 0)
++			r.countRuleHit(ctx, r.loadRules(), 0)
+ 		}
+ 	})
+ }
+diff --git a/route/rule_hits_stub_lx_test.go b/route/rule_hits_stub_lx_test.go
+--- a/route/rule_hits_stub_lx_test.go
++++ b/route/rule_hits_stub_lx_test.go
+@@ -12,11 +12,11 @@
+ // lx: SPECS/TASKS/167-RULE_MATCH_COUNTERS — without with_lx_command the router
+ // keeps no counters: nothing is allocated and nothing is counted.
+ func TestRuleHits_StubCountsNothing_LX(t *testing.T) {
+-	r := &Router{rules: make([]adapter.Rule, 3)}
+-	r.initRuleHits()
+-	r.countRuleHit(context.Background(), 1)
+-	r.countPreMatchHit(&adapter.InboundContext{}, 1, adapter.PreMatchResult{Action: adapter.PreMatchReject})
+-	if r.ruleHits != nil || r.RuleHits() != nil {
++	r := &Router{}
++	r.table.Store(newRuleTable(make([]adapter.Rule, 3)))
++	r.countRuleHit(context.Background(), r.loadRules(), 1)
++	r.countPreMatchHit(&adapter.InboundContext{}, r.loadRules(), 1, adapter.PreMatchResult{Action: adapter.PreMatchReject})
++	if r.RuleHits() != nil {
+ 		t.Fatalf("stub build counted: %v", r.RuleHits())
+ 	}
+ }
+diff --git a/route/rules_live.go b/route/rules_live.go
+new file mode 100644
+--- /dev/null
++++ b/route/rules_live.go
+@@ -0,0 +1,93 @@
++package route
++
++import (
++	"errors"
++	"sync/atomic"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/option"
++	R "github.com/sagernet/sing-box/route/rule"
++	E "github.com/sagernet/sing/common/exceptions"
++)
++
++// Live route rules (meshvpn patch): the route rules of a running router are
++// one immutable ruleTable behind an atomic pointer. A match loads the table
++// once and uses that snapshot for its whole walk, so a connection never sees
++// a mix of old and new rules. ReplaceRules builds, validates and starts the
++// new table, swaps it in, and only then closes the old one.
++
++// ruleTable is one generation of route rules with its match counters
++// (lx SPEC 167: one counter per rule plus one for the final outbound).
++type ruleTable struct {
++	rules  []adapter.Rule
++	hits   []atomic.Uint64
++	closed atomic.Bool
++}
++
++func newRuleTable(rules []adapter.Rule) *ruleTable {
++	return &ruleTable{rules: rules, hits: make([]atomic.Uint64, len(rules)+1)}
++}
++
++// loadRules returns the current generation of rules.
++func (r *Router) loadRules() *ruleTable {
++	return r.table.Load()
++}
++
++// closeRuleTable closes the rules of t once.
++func (r *Router) closeRuleTable(t *ruleTable) error {
++	if t == nil || !t.closed.CompareAndSwap(false, true) {
++		return nil
++	}
++	var errs []error
++	for _, rule := range t.rules {
++		errs = append(errs, rule.Close())
++	}
++	return errors.Join(errs...)
++}
++
++// ReplaceRules atomically replaces the route rules of a started router. The
++// new rules are parsed, validated (outbound and DNS server references must
++// exist now) and started before the swap; on any error the previous rules stay
++// in force and the new ones are closed. Match counters restart from zero for
++// the new table. A rule that needs a process or neighbor finder the router was
++// not started with is rejected: those services are only started at Start.
++func (r *Router) ReplaceRules(options []option.Rule) error {
++	r.ruleSwapMu.Lock()
++	defer r.ruleSwapMu.Unlock()
++	if hasRule(options, isProcessRule) && !r.needFindProcess {
++		return E.New("route rules need the process finder, which the router was not started with")
++	}
++	if hasRule(options, isNeighborRule) && !r.needFindNeighbor {
++		return E.New("route rules need the neighbor finder, which the router was not started with")
++	}
++	built := make([]adapter.Rule, 0, len(options))
++	discard := func() {
++		for _, rule := range built {
++			_ = rule.Close()
++		}
++	}
++	for i, opt := range options {
++		if err := R.ValidateNoNestedRuleActions(opt); err != nil {
++			discard()
++			return E.Cause(err, "parse rule[", i, "]")
++		}
++		rule, err := R.NewRule(r.ctx, r.logger, opt, true)
++		if err != nil {
++			discard()
++			return E.Cause(err, "parse rule[", i, "]")
++		}
++		built = append(built, rule)
++	}
++	if err := r.validateRules(built); err != nil {
++		discard()
++		return err
++	}
++	for i, rule := range built {
++		if err := rule.Start(); err != nil {
++			discard()
++			return E.Cause(err, "initialize rule[", i, "]")
++		}
++	}
++	old := r.table.Swap(newRuleTable(built))
++	return r.closeRuleTable(old)
++}

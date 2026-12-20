@@ -272,6 +272,93 @@ func TestApplyRoutingNoLeak(t *testing.T) {
 	}
 }
 
+// TestApplyRoutingClosesUnauthenticatedInboundSessions verifies that
+// ApplyRouting closes live sessions routed through a retired outbound even when
+// they entered via an unauthenticated inbound (such as a gateway seat's
+// loopback SOCKS5 inbound), while leaving Sessions() free of unauthenticated
+// entries and keeping unrelated sessions alive.
+func TestApplyRoutingClosesUnauthenticatedInboundSessions(t *testing.T) {
+	echo := startEchoTCP(t)
+	seatPort := freeTCPPort(t)
+	otherPort := freeTCPPort(t)
+	for otherPort == seatPort {
+		otherPort = freeTCPPort(t)
+	}
+	cfg := map[string]any{
+		"log": map[string]any{"level": "error"},
+		"inbounds": []any{
+			map[string]any{"type": "socks", "tag": "seat-in", "listen": "127.0.0.1", "listen_port": seatPort},
+			map[string]any{"type": "socks", "tag": "other-in", "listen": "127.0.0.1", "listen_port": otherPort},
+		},
+		"outbounds": []any{
+			map[string]any{"type": "direct", "tag": "direct"},
+			map[string]any{"type": "direct", "tag": "seat-out-1"},
+		},
+		"route": map[string]any{
+			"rules": []any{
+				map[string]any{"inbound": []string{"seat-in"}, "action": "route", "outbound": "seat-out-1"},
+			},
+			"final": "direct",
+		},
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := meshbox.NewServer(meshbox.ServerConfig{RawConfig: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	seatConn, err := socks5Dial(fmt.Sprintf("127.0.0.1:%d", seatPort), echo)
+	if err != nil {
+		t.Fatalf("dial seat-in: %v", err)
+	}
+	t.Cleanup(func() { _ = seatConn.Close() })
+	if err := echoRoundTrip(seatConn); err != nil {
+		t.Fatalf("echo seat-in: %v", err)
+	}
+
+	otherConn, err := socks5Dial(fmt.Sprintf("127.0.0.1:%d", otherPort), echo)
+	if err != nil {
+		t.Fatalf("dial other-in: %v", err)
+	}
+	t.Cleanup(func() { _ = otherConn.Close() })
+	if err := echoRoundTrip(otherConn); err != nil {
+		t.Fatalf("echo other-in: %v", err)
+	}
+
+	// Unauthenticated sessions must not appear in the per-user Sessions() map.
+	if got := srv.Sessions(); len(got) != 0 {
+		t.Fatalf("Sessions() = %v, want empty for unauthenticated inbounds", got)
+	}
+
+	// Replace seat-out-1 with seat-out-2: seatConn must close, otherConn must survive.
+	newRule, err := json.Marshal(map[string]any{
+		"inbound": []string{"seat-in"}, "action": "route", "outbound": "seat-out-2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.ApplyRouting(meshbox.RoutingUpdate{
+		Outbounds: []json.RawMessage{rawOutbound(t, map[string]any{"type": "direct", "tag": "seat-out-2"})},
+		Rules:     []json.RawMessage{newRule},
+		Remove:    []string{"seat-out-1"},
+	}); err != nil {
+		t.Fatalf("ApplyRouting replace: %v", err)
+	}
+	if d := waitConnClosed(t, seatConn, 2*time.Second); d > 2*time.Second {
+		t.Fatalf("unauthenticated seat session closed too late: %v", d)
+	}
+	if err := echoRoundTrip(otherConn); err != nil {
+		t.Fatalf("unrelated session dropped across replace: %v", err)
+	}
+}
+
 // openFDs counts this process's open file descriptors (Linux only).
 func openFDs(t *testing.T) int {
 	t.Helper()

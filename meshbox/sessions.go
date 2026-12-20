@@ -73,12 +73,14 @@ func (t *sessionTracker) addWithID(id uint64, userKey string, metadata adapter.I
 	}
 	t.mu.Lock()
 	t.sessions[id] = s
-	u := t.byUser[userKey]
-	if u == nil {
-		u = make(map[uint64]*activeSession)
-		t.byUser[userKey] = u
+	if userKey != "" {
+		u := t.byUser[userKey]
+		if u == nil {
+			u = make(map[uint64]*activeSession)
+			t.byUser[userKey] = u
+		}
+		u[id] = s
 	}
-	u[id] = s
 	t.mu.Unlock()
 }
 
@@ -87,10 +89,12 @@ func (t *sessionTracker) remove(id uint64) {
 	s, ok := t.sessions[id]
 	if ok {
 		delete(t.sessions, id)
-		if u := t.byUser[s.info.UserKey]; u != nil {
-			delete(u, id)
-			if len(u) == 0 {
-				delete(t.byUser, s.info.UserKey)
+		if s.info.UserKey != "" {
+			if u := t.byUser[s.info.UserKey]; u != nil {
+				delete(u, id)
+				if len(u) == 0 {
+					delete(t.byUser, s.info.UserKey)
+				}
 			}
 		}
 	}
@@ -125,10 +129,12 @@ func (t *sessionTracker) killOutbounds(tags map[string]struct{}) int {
 		}
 		toKill = append(toKill, s)
 		delete(t.sessions, id)
-		if u := t.byUser[s.info.UserKey]; u != nil {
-			delete(u, id)
-			if len(u) == 0 {
-				delete(t.byUser, s.info.UserKey)
+		if s.info.UserKey != "" {
+			if u := t.byUser[s.info.UserKey]; u != nil {
+				delete(u, id)
+				if len(u) == 0 {
+					delete(t.byUser, s.info.UserKey)
+				}
 			}
 		}
 	}
@@ -167,7 +173,8 @@ func (t *sessionTracker) killUser(userKey string) int {
 
 func (t *sessionTracker) RoutedConnection(_ context.Context, conn net.Conn, metadata adapter.InboundContext, _ adapter.Rule, outbound adapter.Outbound) net.Conn {
 	userKey := t.userFor(metadata)
-	if userKey == "" {
+	outTag := outboundTag(outbound)
+	if userKey == "" && outTag == "" {
 		return conn
 	}
 	id := t.nextID.Add(1)
@@ -177,13 +184,14 @@ func (t *sessionTracker) RoutedConnection(_ context.Context, conn net.Conn, meta
 			t.remove(id)
 		},
 	}
-	t.addWithID(id, userKey, metadata, N.NetworkTCP, outboundTag(outbound), func() { _ = tc.Close() })
+	t.addWithID(id, userKey, metadata, N.NetworkTCP, outTag, func() { _ = tc.Close() })
 	return tc
 }
 
 func (t *sessionTracker) RoutedPacketConnection(_ context.Context, conn N.PacketConn, metadata adapter.InboundContext, _ adapter.Rule, outbound adapter.Outbound) N.PacketConn {
 	userKey := t.userFor(metadata)
-	if userKey == "" {
+	outTag := outboundTag(outbound)
+	if userKey == "" && outTag == "" {
 		return conn
 	}
 	id := t.nextID.Add(1)
@@ -193,16 +201,17 @@ func (t *sessionTracker) RoutedPacketConnection(_ context.Context, conn N.Packet
 			t.remove(id)
 		},
 	}
-	t.addWithID(id, userKey, metadata, N.NetworkUDP, outboundTag(outbound), func() { _ = tc.Close() })
+	t.addWithID(id, userKey, metadata, N.NetworkUDP, outTag, func() { _ = tc.Close() })
 	return tc
 }
 
-func (t *sessionTracker) RoutedFlow(_ context.Context, metadata adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) tun.FlowTracker {
+func (t *sessionTracker) RoutedFlow(_ context.Context, metadata adapter.InboundContext, _ adapter.Rule, outbound adapter.Outbound) tun.FlowTracker {
 	userKey := t.userFor(metadata)
-	if userKey == "" {
+	outTag := outboundTag(outbound)
+	if userKey == "" && outTag == "" {
 		return nil
 	}
-	return &trackedFlow{tracker: t, userKey: userKey, metadata: metadata}
+	return &trackedFlow{tracker: t, userKey: userKey, outbound: outTag, metadata: metadata}
 }
 
 var _ adapter.ConnectionTracker = (*sessionTracker)(nil)
@@ -236,6 +245,7 @@ func (c *trackedServerPacketConn) Upstream() any { return c.PacketConn }
 type trackedFlow struct {
 	tracker  *sessionTracker
 	userKey  string
+	outbound string
 	metadata adapter.InboundContext
 	mu       sync.Mutex
 	id       uint64
@@ -251,7 +261,7 @@ func (f *trackedFlow) AttachFlow(handle tun.FlowHandle) {
 	}
 	id := f.tracker.nextID.Add(1)
 	f.id = id
-	f.tracker.addWithID(id, f.userKey, f.metadata, f.metadata.Network, "", func() {
+	f.tracker.addWithID(id, f.userKey, f.metadata, f.metadata.Network, f.outbound, func() {
 		f.mu.Lock()
 		f.closed = true
 		f.mu.Unlock()

@@ -8,7 +8,6 @@ package meshbox_test
 
 import (
 	"encoding/json"
-	"fmt"
 	"testing"
 	"time"
 
@@ -36,9 +35,9 @@ func TestXrayXHTTP(t *testing.T) {
 	modes := []string{"stream-up", "packet-up"}
 
 	t.Run("meshbox-client-to-xray-server", func(t *testing.T) {
-		hsHost, hsPort := startRealityCamouflage(t, sni)
+		camo := startRealityCamouflageServer(t, sni)
 		port := freeTCPPort(t)
-		pub := startXrayServer(t, bin, uuid, sni, fmt.Sprintf("%s:%d", hsHost, hsPort), []xrayInbound{
+		pub := startXrayServer(t, bin, uuid, sni, camo, []xrayInbound{
 			{port: port, xhttpPath: xhttpPath},
 		})
 		for _, mode := range modes {

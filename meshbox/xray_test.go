@@ -139,13 +139,14 @@ func startXrayProcess(t *testing.T, bin string, cfg map[string]any, ports ...uin
 	return &xrayProc{kill: kill}, logPath
 }
 
-func startXrayServer(t *testing.T, bin, uuid, sni, target string, ins []xrayInbound) string {
+func startXrayServer(t *testing.T, bin, uuid, sni string, camo *realityCamouflage, ins []xrayInbound) string {
 	t.Helper()
 	k, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	enc := base64.RawURLEncoding
+	target := camo.addr()
 	inbounds := make([]any, 0, len(ins))
 	ports := make([]uint16, 0, len(ins))
 	for _, in := range ins {
@@ -186,7 +187,19 @@ func startXrayServer(t *testing.T, bin, uuid, sni, target string, ins []xrayInbo
 			},
 		}},
 	}
-	startXrayProcess(t, bin, cfg, ports...)
+	_, logPath := startXrayProcess(t, bin, cfg)
+	// Xray's REALITY server probes the target asynchronously on startup
+	// (DetectPostHandshakeRecordsLens: ALPN 0, 1, 2). Until each key is stored,
+	// authenticated handshakes sleep 5s before marking handshake complete, which
+	// collides with the camouflage server's 5s ReadHeaderTimeout and closes the
+	// client conn with EOF. Wait for the 3 probe connections to close before
+	// waitTCPPort triggers its own connection to the target.
+	if err := camo.waitClosed(3, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range ports {
+		waitTCPPort(t, p, logPath)
+	}
 	return enc.EncodeToString(k.PublicKey().Bytes())
 }
 
@@ -405,9 +418,9 @@ func TestXrayVLESSReality(t *testing.T) {
 	t.Run("meshbox-client-to-xray-server", func(t *testing.T) {
 		for _, tc := range flows {
 			t.Run(tc.name, func(t *testing.T) {
-				hsHost, hsPort := startRealityCamouflage(t, sni)
+				camo := startRealityCamouflageServer(t, sni)
 				port := freeTCPPort(t)
-				pub := startXrayServer(t, bin, uuid, sni, fmt.Sprintf("%s:%d", hsHost, hsPort), []xrayInbound{
+				pub := startXrayServer(t, bin, uuid, sni, camo, []xrayInbound{
 					{port: port, flow: tc.flow},
 				})
 				_, socks := startClientBox(t, vlessClientOutbound(port, uuid, tc.flow, sni, pub))

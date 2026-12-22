@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -251,7 +252,39 @@ func generateSelfSignedCertPEM(t *testing.T, cn string) (certPEM, keyPEM string)
 	return string(cPEM), string(kPEM)
 }
 
+type realityCamouflage struct {
+	host   string
+	port   uint16
+	closed atomic.Int64
+	ch     chan struct{}
+}
+
+func (c *realityCamouflage) addr() string {
+	return fmt.Sprintf("%s:%d", c.host, c.port)
+}
+
+func (c *realityCamouflage) waitClosed(want int64, limit time.Duration) error {
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	for {
+		if got := c.closed.Load(); got >= want {
+			return nil
+		}
+		select {
+		case <-c.ch:
+		case <-timer.C:
+			return fmt.Errorf("camouflage server saw %d closed connection(s) after %v, want %d", c.closed.Load(), limit, want)
+		}
+	}
+}
+
 func startRealityCamouflage(t *testing.T, sni string) (host string, port uint16) {
+	t.Helper()
+	camo := startRealityCamouflageServer(t, sni)
+	return camo.host, camo.port
+}
+
+func startRealityCamouflageServer(t *testing.T, sni string) *realityCamouflage {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -276,15 +309,29 @@ func startRealityCamouflage(t *testing.T, sni string) (host string, port uint16)
 	if err != nil {
 		t.Fatal(err)
 	}
+	addr := ln.Addr().(*net.TCPAddr)
+	camo := &realityCamouflage{
+		host: addr.IP.String(),
+		port: uint16(addr.Port), //nolint:gosec // port from net.TCPAddr
+		ch:   make(chan struct{}, 1),
+	}
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, "camouflage\n")
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ErrorLog:          log.New(io.Discard, "", 0),
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			if st == http.StateClosed {
+				camo.closed.Add(1)
+				select {
+				case camo.ch <- struct{}{}:
+				default:
+				}
+			}
+		},
 	}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
-	addr := ln.Addr().(*net.TCPAddr)
-	return addr.IP.String(), uint16(addr.Port) //nolint:gosec // port from net.TCPAddr
+	return camo
 }

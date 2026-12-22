@@ -1,0 +1,24 @@
+diff --git a/adapter/inbound/manager.go b/adapter/inbound/manager.go
+--- a/adapter/inbound/manager.go
++++ b/adapter/inbound/manager.go
+@@ -89,7 +89,7 @@
+ func (m *Manager) Inbounds() []adapter.Inbound {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+-	return m.inbounds
++	return slices.Clone(m.inbounds)
+ }
+ 
+ func (m *Manager) Get(tag string) (adapter.Inbound, bool) {
+diff --git a/adapter/outbound/manager.go b/adapter/outbound/manager.go
+--- a/adapter/outbound/manager.go
++++ b/adapter/outbound/manager.go
+@@ -149,7 +149,7 @@
+ func (m *Manager) Outbounds() []adapter.Outbound {
+ 	m.access.RLock()
+ 	defer m.access.RUnlock()
+-	return m.outbounds
++	return slices.Clone(m.outbounds)
+ }
+ 
+ func (m *Manager) Outbound(tag string) (adapter.Outbound, bool) {

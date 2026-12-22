@@ -65,6 +65,7 @@ type Server struct {
 	tracker *sessionTracker
 
 	mu        sync.Mutex
+	routingMu sync.Mutex // serializes ApplyRouting without holding mu during StartOutbound/ReplaceRules
 	started   bool
 	starting  bool
 	startDone chan struct{}
@@ -781,9 +782,16 @@ type routeRulesReplacer interface {
 // force; an error while removing old outbounds is reported after the new
 // routing is already in effect (the removal can be retried by the caller).
 func (s *Server) ApplyRouting(u RoutingUpdate) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+	s.routingMu.Lock()
+	defer s.routingMu.Unlock()
+
+	isClosed := func() bool {
+		s.mu.Lock()
+		closed := s.closed
+		s.mu.Unlock()
+		return closed
+	}
+	if isClosed() {
 		return errors.New("meshbox: server is closed")
 	}
 	ctx := s.box.Context()
@@ -854,26 +862,13 @@ func (s *Server) ApplyRouting(u RoutingUpdate) error {
 				}
 			}
 		}
-		if rules != nil {
-			for i, r := range rules {
-				if tag := ruleOutboundTagOption(r); tag != "" {
-					if _, drop := removed[tag]; drop {
-						return fmt.Errorf("meshbox: new rule[%d] still references removed outbound %q", i, tag)
-					}
-				}
-			}
-		} else if rr, ok := router.(interface{ Rules() []adapter.Rule }); ok {
-			for i, r := range rr.Rules() {
-				if tag := ruleOutboundTagAdapter(r); tag != "" {
-					if _, drop := removed[tag]; drop {
-						return fmt.Errorf("meshbox: rule[%d] still references removed outbound %q", i, tag)
-					}
-				}
-			}
+		if err := checkRemovedOutboundsReferenced(router, rules, removed); err != nil {
+			return err
 		}
 	}
 
-	// 1. Create and start the new outbounds; roll back on any failure.
+	// 1. Create and start the new outbounds outside s.mu so slow network
+	// initialization never stalls session auth checks; roll back on failure.
 	var created []string
 	rollback := func() {
 		for i := len(created) - 1; i >= 0; i-- {
@@ -881,6 +876,10 @@ func (s *Server) ApplyRouting(u RoutingUpdate) error {
 		}
 	}
 	for _, o := range parsed {
+		if isClosed() {
+			rollback()
+			return errors.New("meshbox: server is closed")
+		}
 		logger := s.box.box.LogFactory().NewLogger(fmt.Sprintf("outbound/%s[%s]", o.Type, o.Tag))
 		if err := s.box.Outbound().Create(ctx, router, logger, o.Tag, o.Type, o.Options); err != nil {
 			rollback()
@@ -904,6 +903,10 @@ func (s *Server) ApplyRouting(u RoutingUpdate) error {
 	}
 
 	// 2. Swap the rules in one step (validated and started by the router).
+	if isClosed() {
+		rollback()
+		return errors.New("meshbox: server is closed")
+	}
 	if rules != nil {
 		if err := ruleCtrl.ReplaceRules(rules); err != nil {
 			rollback()
@@ -935,6 +938,31 @@ func (s *Server) ApplyRouting(u RoutingUpdate) error {
 			return fmt.Errorf("meshbox: new routing applied, but removing outbounds failed: %w", lastErr)
 		}
 		pending = next
+	}
+	return nil
+}
+
+func checkRemovedOutboundsReferenced(router any, rules []option.Rule, removed map[string]struct{}) error {
+	if rules != nil {
+		for i, r := range rules {
+			if tag := ruleOutboundTagOption(r); tag != "" {
+				if _, drop := removed[tag]; drop {
+					return fmt.Errorf("meshbox: new rule[%d] still references removed outbound %q", i, tag)
+				}
+			}
+		}
+		return nil
+	}
+	rr, ok := router.(interface{ Rules() []adapter.Rule })
+	if !ok {
+		return errors.New("meshbox: router does not expose active rules; cannot verify outbound removal")
+	}
+	for i, r := range rr.Rules() {
+		if tag := ruleOutboundTagAdapter(r); tag != "" {
+			if _, drop := removed[tag]; drop {
+				return fmt.Errorf("meshbox: rule[%d] still references removed outbound %q", i, tag)
+			}
+		}
 	}
 	return nil
 }

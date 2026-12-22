@@ -23,8 +23,8 @@ Interfaces:
 
 | Area | Status on `dev` |
 |---|---|
-| **VLESS + Reality + Vision** | Implemented and tested (`vless_test.go`; requires `with_utls`) |
-| **VLESS + XHTTP** | Server patch (`sing-box-lx-0100-xhttp-server.patch`, requires `with_xhttp`) supports `stream-up` and `packet-up` only; **`stream-one` and HTTP/3 are refused by the server**. No `meshbox`-level XHTTP integration test yet |
+| **VLESS + Reality + Vision** | Implemented and tested (`vless_test.go`, `xray_test.go`; requires `with_utls`, Xray tests `linux && with_utls`) |
+| **VLESS + XHTTP** | Server patch (`sing-box-lx-0100-xhttp-server.patch`, requires `with_xhttp`) supports `stream-up` and `packet-up` only; **`stream-one` and HTTP/3 are refused by the server**. Tested against pinned Xray in both directions (`xray_xhttp_test.go`; requires `linux && with_utls && with_xhttp`) |
 | **Hysteria2** | Implemented and tested (`hysteria2_test.go`; requires `with_quic`) |
 | **Shadowsocks-2022, Trojan, AnyTLS, ShadowTLS, SSH (outbound)** | Registered unconditionally in `sing-box-lx` `include/registry.go`; no `meshbox` typed `InboundSpec` wrapper or integration tests yet |
 | **TUIC, MASQUE (outbound)** | Registered under `with_quic` (`client`, `server`, `full` profiles); no `meshbox` typed wrapper or integration tests yet |
@@ -88,7 +88,7 @@ Note: `with_naive_outbound` is not included in any profile. Per umbrella ADR-003
 ## 6. Client Integration and Xray Bridge
 
 - **Custom outbounds (`Options.RegisterOutbounds`):** allows assemblers (such as `client/engine`) to register custom outbound types before `Options.RawConfig` is parsed. `ParseOutbound(ctx, raw)` decodes a single outbound JSON object using the box's registries.
-- **Xray conformance & bridge (`mb_xray_bridge`):** *planned* — `mb_xray_bridge` is not present in `engine/` on `dev`. `tools/fetch-xray.sh` fetches the pinned Xray binary for future conformance tests.
+- **Xray conformance & bridge (`mb_xray_bridge`):** `TestXrayVLESSReality` (`xray_test.go`, plain and `xtls-rprx-vision`, plus session kill) and `TestXrayXHTTP` (`xray_xhttp_test.go`, `stream-up` and `packet-up` over Reality, plus abrupt close and session kill) test loopback interoperability in both directions against the pinned Xray binary (`v26.11.9`) fetched by `tools/fetch-xray.sh` (`make test-xray`). `mb_xray_bridge` itself is *planned* (not present in `engine/` on `dev`).
 
 ---
 
@@ -107,8 +107,8 @@ Note: `with_naive_outbound` is not included in any profile. Per umbrella ADR-003
   - `sing-box-lx-0300-live-outbounds.patch` — `OutboundManager.StartOutbound` and `Remove`
   - `sing-box-lx-0400-manager-snapshots.patch` — lock-protected snapshots in `Inbounds()` and `Outbounds()`
   - `sing-quic-0001-hysteria2-users-and-sessions.patch` — Hysteria2 string-keyed users and `CloseUser`
-- **Existing tests (`engine/meshbox/`):** `box_test.go` (JSON config contract, `Box` lifecycle, `ParseOutbound`), `vless_test.go` (VLESS+Reality+Vision, concurrent user updates, `RawInboundSpec`), `hysteria2_test.go` (Hysteria2 QUIC/UDP kill, concurrent user updates), `awg_test.go` (basic AWG peer add/remove/replace and kill), and `routing_test.go` (`ApplyRouting` live swap, rollback/leak, unauthenticated inbound session teardown).
-- **Commands:** inside `engine/`, `make check`, `make test` (runs `TestVision*` separately with `-gcflags=all=-d=checkptr=0` under `-race`), `make test-profiles`, and `make test-xray` (`TestXray*` conformance tests are not yet added to `engine/meshbox/`). From the umbrella repository, `tools/agent-test engine ./meshbox/...` runs the package tests.
+- **Existing tests (`engine/meshbox/`):** `box_test.go` (JSON config contract, `Box` lifecycle, `ParseOutbound`), `vless_test.go` (VLESS+Reality+Vision, concurrent user updates, `RawInboundSpec`), `hysteria2_test.go` (Hysteria2 QUIC/UDP kill, concurrent user updates), `awg_test.go` (basic AWG peer add/remove/replace and kill), `routing_test.go` (`ApplyRouting` live swap, rollback/leak, unauthenticated inbound session teardown), `xray_test.go` (`TestXrayVLESSReality`, plain and Vision against Xray in both directions on Linux), and `xray_xhttp_test.go` (`TestXrayXHTTP`, `stream-up` and `packet-up` against Xray in both directions on Linux).
+- **Commands:** inside `engine/`, `make check`, `make test` (runs `TestVision*` separately with `-gcflags=all=-d=checkptr=0` under `-race`), `make test-profiles`, and `make test-xray` (runs `TestXray*` with `-race -gcflags=all=-d=checkptr=0` against the binary from `tools/fetch-xray.sh`). From the umbrella repository, `tools/agent-test engine ./meshbox/...` runs the package tests.
 
 ---
 

@@ -33,10 +33,12 @@ Status: pre-alpha, under active development.
 
 | Profile | Build tags |
 |---|---|
-| `client` | `with_utls,with_quic,with_xhttp` |
+| `client` | `with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor` |
 | `server` | `with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor` |
 | `awg` | `with_wireguard,with_awg,with_gvisor` |
 | `full` | `with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor,with_lx_chain` |
+
+Default desktop `client` builds include `AWG_TAGS` (`with_wireguard,with_awg,with_gvisor`) per umbrella ADR-0035, matching `Makefile`.
 
 ## Development
 

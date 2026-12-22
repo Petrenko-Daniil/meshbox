@@ -253,11 +253,20 @@ func TestApplyRoutingNoLeak(t *testing.T) {
 			t.Fatalf("remove %s: %v", in, err)
 		}
 	}
-	// Warm up: the runtime and sing's splice pipe pool fill on first use.
+	drainSplicePool := func() {
+		// Go's internal/poll.splicePipePool is a sync.Pool of pipe FDs whose
+		// entries survive one GC in the victim cache and are closed
+		// asynchronously via runtime.AddCleanup after the second GC.
+		runtime.GC()
+		runtime.GC()
+		time.Sleep(100 * time.Millisecond)
+	}
+	// Warm up before taking the baseline.
 	for i := 0; i < 30; i++ {
 		cycle(i)
 	}
 	time.Sleep(200 * time.Millisecond)
+	drainSplicePool()
 	before := runtime.NumGoroutine()
 	fdsBefore := openFDs(t)
 	for i := 30; i < 50; i++ {
@@ -267,7 +276,14 @@ func TestApplyRoutingNoLeak(t *testing.T) {
 	if after := runtime.NumGoroutine(); after > before+5 {
 		t.Fatalf("goroutines grew from %d to %d over 20 cycles after warm-up", before, after)
 	}
-	if fdsAfter := openFDs(t); fdsAfter > fdsBefore+2 {
+	drainSplicePool()
+	fdsAfter := openFDs(t)
+	for deadline := time.Now().Add(time.Second); fdsAfter > fdsBefore+2 && time.Now().Before(deadline); {
+		runtime.GC()
+		time.Sleep(50 * time.Millisecond)
+		fdsAfter = openFDs(t)
+	}
+	if fdsAfter > fdsBefore+2 {
 		t.Fatalf("open descriptors grew from %d to %d over 20 cycles after warm-up", fdsBefore, fdsAfter)
 	}
 }

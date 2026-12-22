@@ -92,15 +92,65 @@ func startEchoUDP(t *testing.T) string {
 	return pc.LocalAddr().String()
 }
 
+const (
+	// Disjoint from the 24000..29999 range used by server/ and client/ tests,
+	// and below Linux's default ephemeral outbound range (32768..60999).
+	testPortMin = 30000
+	testPortMax = 32001 // exclusive; covers 30000..32000 inclusive
+)
+
+var (
+	usedTestPortsMu sync.Mutex
+	nextTestPort    uint16 = testPortMin
+	usedTestPorts          = map[uint16]bool{}
+)
+
+// reserveTestPort reserves a free port from a single pool shared across TCP and
+// UDP callers outside the kernel's ephemeral outbound range. Dual-protocol
+// inbounds (such as mixed) bind both TCP and UDP on the same port, so probing
+// both protocols prevents concurrent tests or outbound dials from colliding on
+// it before the listener binds. The reservation is released on test cleanup.
+func reserveTestPort(t *testing.T) uint16 {
+	t.Helper()
+	for range testPortMax - testPortMin {
+		usedTestPortsMu.Lock()
+		p := nextTestPort
+		nextTestPort++
+		if nextTestPort >= testPortMax {
+			nextTestPort = testPortMin
+		}
+		if usedTestPorts[p] {
+			usedTestPortsMu.Unlock()
+			continue
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		if err != nil {
+			usedTestPortsMu.Unlock()
+			continue
+		}
+		_ = ln.Close()
+		pc, err := net.ListenPacket("udp4", fmt.Sprintf("0.0.0.0:%d", p))
+		if err != nil {
+			usedTestPortsMu.Unlock()
+			continue
+		}
+		_ = pc.Close()
+		usedTestPorts[p] = true
+		usedTestPortsMu.Unlock()
+		t.Cleanup(func() {
+			usedTestPortsMu.Lock()
+			delete(usedTestPorts, p)
+			usedTestPortsMu.Unlock()
+		})
+		return p
+	}
+	t.Fatal("no free test port in reserved range")
+	return 0
+}
+
 func freeTCPPort(t *testing.T) uint16 {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return uint16(port) //nolint:gosec // port from net.TCPAddr
+	return reserveTestPort(t)
 }
 
 func startClientBox(t *testing.T, outbound map[string]any, endpoints ...map[string]any) (*meshbox.Box, string) {

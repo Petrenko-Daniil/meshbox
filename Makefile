@@ -7,10 +7,12 @@ GO        ?= go
 GITLEAKS_VERSION      ?= v8.30.1
 GOLANGCI_LINT_VERSION ?= v2.16.0
 
-# Build profiles (README.md).
-CLIENT_TAGS := with_utls,with_quic,with_xhttp
-SERVER_TAGS := with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor
+# Build profiles (README.md, ADR-0023, umbrella ADR-0035).
+# Default desktop client builds carry AWG as a userspace WireGuard endpoint hop
+# (gVisor netstack); a build without AWG_TAGS rejects awg entries.
 AWG_TAGS    := with_wireguard,with_awg,with_gvisor
+CLIENT_TAGS := with_utls,with_quic,with_xhttp,$(AWG_TAGS)
+SERVER_TAGS := with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor
 FULL_TAGS   := with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor,with_lx_chain
 TAGS        ?= $(FULL_TAGS)
 

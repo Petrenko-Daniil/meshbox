@@ -58,12 +58,12 @@ Build tags in `engine/Makefile` and `engine/meshbox/feature_*.go` control compil
 
 | Profile | Build Tags (`engine/Makefile`) | Target |
 |---|---|---|
-| `client` | `with_utls,with_quic,with_xhttp` | Native client (`meshvpn`): Reality/uTLS, Hysteria2/QUIC, XHTTP |
+| `client` | `with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor` | Native desktop client (`meshvpn`): Reality/uTLS, Hysteria2/QUIC, XHTTP, WireGuard/AWG (umbrella ADR-0035) |
 | `server` | `with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor` | Node daemon (`meshd`): VLESS+Reality, XHTTP, Hysteria2, WireGuard/AWG |
 | `awg` | `with_wireguard,with_awg,with_gvisor` | Minimal WireGuard / AmneziaWG profile (inter-node links, constrained routers) |
 | `full` | `with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor,with_lx_chain` | Complete feature set for testing and multi-hop builds |
 
-Note: `with_naive_outbound` is not included in any profile. In `engine/Makefile`, the `client` profile does not enable `with_wireguard`, `with_awg`, or `with_gvisor` (the umbrella repository `Makefile` adds `AWG_TAGS` to its `CLIENT_TAGS`). `meshbox.CompiledFeatures()` reports the seven profile flags compiled into the binary.
+Note: `with_naive_outbound` is not included in any profile. Per umbrella ADR-0035, `client` matches the umbrella repository `Makefile` and includes `AWG_TAGS` (`with_wireguard,with_awg,with_gvisor`) for default desktop builds; mobile and router builds choose their tags separately. `meshbox.CompiledFeatures()` reports the seven profile flags compiled into the binary.
 
 ---
 

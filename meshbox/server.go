@@ -65,7 +65,7 @@ type Server struct {
 	tracker *sessionTracker
 
 	mu        sync.Mutex
-	routingMu sync.Mutex // serializes ApplyRouting without holding mu during StartOutbound/ReplaceRules
+	routingMu sync.Mutex // serializes ApplyRouting and Close without holding mu during StartOutbound/ReplaceRules
 	started   bool
 	starting  bool
 	startDone chan struct{}
@@ -206,6 +206,8 @@ func (s *Server) Close() error {
 	if done != nil {
 		<-done
 	}
+	s.routingMu.Lock()
+	defer s.routingMu.Unlock()
 	err := s.box.Close()
 	s.tracker.killAll()
 	return err

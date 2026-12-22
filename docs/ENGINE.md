@@ -1,98 +1,117 @@
 # MeshVPN Data-Plane Engine (`meshbox`)
 
-> Authoritative decisions: [ADR-0023](adr/0023-client-engine-embedded.md) (embedded client engine), [ADR-0029](adr/0029-meshbox-engine.md) (unified `meshbox` engine for client and server). Related specs: [CLIENT.md](CLIENT.md), [ARCHITECTURE.md](ARCHITECTURE.md), [engine/README.md](../engine/README.md).
+> Authoritative decisions: [ADR-0023](adr/0023-client-engine-embedded.md) (embedded client engine), [ADR-0029](adr/0029-meshbox-engine.md) (unified `meshbox` engine for client and server). Related specs live in the umbrella repository (`docs/CLIENT.md`, `docs/ARCHITECTURE.md`, `docs/CONTROL_PLANE.md`).
 
 ---
 
 ## 1. Overview and Role
 
-`meshbox` (`engine/`, Go module `meshvpn.local/engine`) is MeshVPN's unified data-plane engine built on a pinned `sing-box-lx` base with reproducible patches in `engine/patches/`. Both the native client (`meshvpn`) and server daemon (`meshd`) embed `meshbox` as an in-process Go library, eliminating multi-engine duplication and process-restart config reloads (ADR-0029).
+`meshbox` (`engine/`, Go module `meshvpn.local/engine`) is MeshVPN's unified data-plane engine built on a pinned `sing-box-lx` (`v1.14.9-lx.54`) and `sing-quic` base with reproducible patches in `engine/patches/`. Both the native client (`meshvpn`) and server daemon (`meshd`) embed `meshbox` as an in-process Go library (ADR-0029).
 
-`meshbox` exposes three interfaces:
-1. **Go API:** embedded in `client/` (implementing C10 `Dataplane`) and `meshd` (implementing C8 `ServerEngine`).
-2. **Local control API:** runtime inspection and management on a host.
-3. **Standalone `meshbox` binary:** CLI/harness for debugging, conformance tests, and censorship lab stands.
+Interfaces:
+1. **Go API (`meshbox` package):** implemented on `dev` — `Box`, `Server`, `ParseOutbound`, and `CompiledFeatures`.
+2. **Local control API:** *planned* (not present in `engine/` on `dev`).
+3. **Standalone `meshbox` binary:** *planned* (no `cmd/` in `engine/` on `dev`).
 
-**Module dependency invariant:** `engine/` never imports `core/*`; `core/` never imports `engine/`; `client/`, `meshd`, and `lab/` compose both.
+**Format boundary:** `meshbox` accepts JSON-encoded `sing-box` configuration via `Options.RawConfig` (and optionally `ServerConfig.RawConfig`, `RoutingUpdate.{Outbounds,Rules}`, `RawInboundSpec.Raw`, `V2RayTransportSpec.Raw`, and `ParseOutbound`), decoded with `sing`'s `sjson.UnmarshalExtendedContext`. Sealed CBOR `NetworkBundle` payloads are **not** parsed inside `engine/`: they are verified, opened, and projected outside in `client/` and `server/` via `core/bundle`.
+
+**Module dependency invariant:** `engine/` never imports `core/*`; `core/` never imports `engine/`; `client/`, `server/`, and `lab/` compose both (ADR-0029).
 
 ---
 
-## 2. Requirements
+## 2. Capabilities (Current `dev` vs Planned)
 
-| Area | Capabilities |
+| Area | Status on `dev` |
 |---|---|
-| **Client ↔ Entry protocols** | VLESS (Reality, Vision, XHTTP `stream-up`/`packet-up`/`stream-one`), Shadowsocks-2022, Trojan, Hysteria2, TUIC, AnyTLS, ShadowTLS, `naive`, WireGuard, AmneziaWG 2.0/3.0, MASQUE, SSH, DNS tunnel (emergency) |
-| **Inter-node & mesh** | WireGuard/AmneziaWG, VLESS, Hysteria2, reverse tunnels (`home` behind NAT) |
-| **Routing & DNS** | Domain/IP/process rules, `fakeip`, geo-split rule sets, per-connection `mesh` outbound, route labels |
-| **In-process control** | Atomic `ServerEngine.Apply(DesiredNode)` (online user/slot updates keyed by `uid_N:d` without dropping unaffected sessions), `KillSessions` (≤ 2s revocation), `Sessions()` (no client IP storage) |
-| **Observability** | Per-connection `ConnectionTracker` (bytes, timing, close), outer socket `TCP_INFO` via custom dialer |
-| **Platforms & modularity** | Linux (`glibc`/`musl`), Windows, Android (`libbox`/AAR), OpenWrt routers; compile-time build tags |
+| **VLESS + Reality + Vision** | Implemented and tested (`vless_test.go`; requires `with_utls`) |
+| **VLESS + XHTTP** | Server patch (`sing-box-lx-0100-xhttp-server.patch`, requires `with_xhttp`) supports `stream-up` and `packet-up` only; **`stream-one` and HTTP/3 are refused by the server**. No `meshbox`-level XHTTP integration test yet |
+| **Hysteria2** | Implemented and tested (`hysteria2_test.go`; requires `with_quic`) |
+| **Shadowsocks-2022, Trojan, AnyTLS, ShadowTLS, SSH (outbound)** | Registered unconditionally in `sing-box-lx` `include/registry.go`; no `meshbox` typed `InboundSpec` wrapper or integration tests yet |
+| **TUIC, MASQUE (outbound)** | Registered under `with_quic` (`client`, `server`, `full` profiles); no `meshbox` typed wrapper or integration tests yet |
+| **WireGuard / basic AmneziaWG** | Implemented and tested (`awg_test.go`; requires `with_wireguard,with_awg,with_gvisor`) with basic obfuscation (`Jc`, `Jmin`, `Jmax`, `S1`, `S2`, single-number `H1`–`H4`) |
+| **AmneziaWG 2.0/3.0** | *Planned / unverified in `meshbox`:* `AWGOptions` carries the fields (`S3`/`S4`, ranged `H1`–`H4`, `I1`–`I5`, `HeaderProtectionKey`, `ContentPaddingAddition`, timing knobs, `RandomTrailers`, `DisableCookies`) and `sing-box-lx` accepts them under `with_awg`, but `meshbox` tests do not yet cover AWG 2.0/3.0 features or interoperability |
+| **`naive`** | *Planned / disabled:* `with_naive_outbound` is not enabled in any build profile (`include/naive_outbound_stub.go` returns a `"rebuild with -tags with_naive_outbound"` error); `meshbox` has no `naive` spec or tests |
+| **DNS tunnel (emergency), reverse tunnels (`home` behind NAT)** | *Planned* (not present in `engine/` or `include/registry.go`) |
+| **Routing & DNS** | `sing-box` router and DNS transport registry (including `fakeip`) are wired in `Box`; per-connection `mesh` outbound is supplied outside `engine/` via `Options.RegisterOutbounds` |
+| **In-process control (`meshbox.Server`)** | Implemented: `UpsertInbound`, `RemoveInbound`, `Inbounds`, `InboundPort`, `AddUser`/`RemoveUser`/`ReplaceUsers`/`Users`, `AddAWGPeer`/`RemoveAWGPeer`/`ReplaceAWGPeers`, `ApplyRouting`, `Sessions`, `KillSessions`. Higher-level `ServerEngine.Apply(DesiredNode)` lives in `server/` (`meshd`) |
+| **Observability** | `sessionTracker` (`adapter.ConnectionTracker`) tracks active sessions without client IP storage (`ID`, `UserKey`, `Inbound`, `InboundType`, `Network`, `OpenedAt`). `remote_addr_family`, byte counters, and outer-socket `TCP_INFO` dialer are *planned* / outside `engine/` |
+| **Platforms & modularity** | Compile-time build tags in `engine/Makefile` and `engine/meshbox/feature_*.go`. Android `libbox`/AAR packaging and OpenWrt fast path are *planned* / outside `engine/` |
 
 ---
 
 ## 3. Architecture of `sing-box` Base and Extensions
 
-- **Lifecycle (`Box`):** 4-phase startup (`Initialize → Start → PostStart → Started`) with `context`-scoped services and zero global singletons.
-- **Adapters:** `Inbound`, `Outbound` (`N.Dialer`), `Endpoint` (combined inbound+outbound used for WireGuard/AmneziaWG), and `Service`.
-- **Router:** `RouteConnectionEx / RoutePacketConnectionEx` supports `sniff`, `resolve`, `route`, `reject`, `hijack-dns`, and `bypass` (Linux kernel bypass for router fast paths); `Router.AppendTracker(ConnectionTracker)` provides non-invasive connection telemetry.
-- **Compile-time registry:** `include/registry.go` wires protocol packages guarded by build tags (`with_quic`, `with_utls`, `with_wireguard`, `with_xhttp`, `with_awg`, `with_gvisor`, `with_naive_outbound`, `with_tailscale`, `with_lx_chain`), with `_stub.go` fallbacks returning clear "rebuild with tag" errors when disabled.
-- **Android (`libbox`):** `experimental/libbox` provides `gomobile` bindings (`PlatformInterface` for `OpenTun()`, `FindConnectionOwner()`, network monitors) for Kotlin UI integration.
+- **Lifecycle (`Box`):** `New(Options)` rejects empty `RawConfig`, builds the six registries (`Inbound`, `Outbound`, `Endpoint`, `DNSTransport`, `Service`, `CertificateProvider`), optionally calls `Options.RegisterOutbounds`, wraps a cancellable `context.Context` via `box.Context(...)`, unmarshals JSON via `sjson.UnmarshalExtendedContext[option.Options]`, and constructs `box.Box` without starting listeners. `Start()` calls `box.Box.Start()`; `Close()` closes the box and cancels its context.
+- **Adapters:** `Inbound`, `Outbound`, `Endpoint` (used for WireGuard/AWG), `Service`, `DNSTransport`, and `CertificateProvider`.
+- **Router & `sessionTracker`:** `NewServer` attaches `sessionTracker` (`adapter.ConnectionTracker`) via `Router().AppendTracker`. It hooks `RoutedConnection`, `RoutedPacketConnection`, and `RoutedFlow` keyed by `userKey` and outbound tag without storing client IPs; AWG sessions are attributed by longest-prefix match of source IP against configured peer `AllowedIPs`.
+- **Compile-time registry & build tags:**
+  - Profile tags wired in `engine/Makefile` and `engine/meshbox/feature_*.go`: `with_utls`, `with_quic`, `with_xhttp`, `with_wireguard`, `with_awg`, `with_gvisor`, `with_lx_chain` (reported at runtime by `meshbox.CompiledFeatures()`).
+  - Additional upstream `sing-box-lx` tags in `third_party/sing-box-lx/include/` that are **not enabled** in any `meshbox` build profile: `with_naive_outbound`, `with_tailscale`, `with_clash_api`, `with_v2ray_api`, `with_acme`, `with_dhcp`, `with_cloudflared`, `with_trusttunnel`, `with_openconnect`, `with_openvpn`, `with_ccm`, `with_ocm`, `with_usbip`, `with_lx_impair`.
+  - Disabled features fall back to explicit stub errors (for example, `naive` outbound returns `"rebuild with -tags with_naive_outbound"`, and AWG options without `with_awg` return `"awg support not built"` / `"rebuild with -tags with_awg"`).
+- **Android (`libbox`):** *planned* — upstream `experimental/libbox` exists in `sing-box-lx` but is not built or wired by `engine/Makefile`.
 
 ---
 
 ## 4. Build Profiles
 
-Build tags in `Makefile` and `engine/meshbox/feature_*.go` control compiled capabilities per target:
+Build tags in `engine/Makefile` and `engine/meshbox/feature_*.go` control compiled capabilities per target:
 
-| Profile | Build Tags | Target |
+| Profile | Build Tags (`engine/Makefile`) | Target |
 |---|---|---|
 | `client` | `with_utls,with_quic,with_xhttp` | Native client (`meshvpn`): Reality/uTLS, Hysteria2/QUIC, XHTTP |
-| `server` | `with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor` | Node daemon (`meshd`): VLESS+Reality, XHTTP, Hysteria2, AmneziaWG/WireGuard |
+| `server` | `with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor` | Node daemon (`meshd`): VLESS+Reality, XHTTP, Hysteria2, WireGuard/AWG |
 | `awg` | `with_wireguard,with_awg,with_gvisor` | Minimal WireGuard / AmneziaWG profile (inter-node links, constrained routers) |
 | `full` | `with_utls,with_quic,with_xhttp,with_wireguard,with_awg,with_gvisor,with_lx_chain` | Complete feature set for testing and multi-hop builds |
 
-Runtime configuration enables or disables compiled protocols dynamically via bundles and `Tactics` without shipping new binaries.
+Note: `with_naive_outbound` is not included in any profile. In `engine/Makefile`, the `client` profile does not enable `with_wireguard`, `with_awg`, or `with_gvisor` (the umbrella repository `Makefile` adds `AWG_TAGS` to its `CLIENT_TAGS`). `meshbox.CompiledFeatures()` reports the seven profile flags compiled into the binary.
 
 ---
 
-## 5. Server Data Plane (`ServerEngine` / C8)
+## 5. Server Data Plane (`meshbox.Server`)
 
-`meshd` embeds `meshbox` in `server` profile, replacing external per-protocol daemons on MeshVPN nodes (ADR-0029):
-- **Required server transports:** VLESS + Reality + Vision, VLESS + XHTTP (`stream-up` / `packet-up`), Hysteria2, and AmneziaWG.
-- **Online user & slot management:** inbounds index credentials by `<uid_N hex>:<d decimal>` so `Apply(DesiredNode)` updates active credential windows (`installed_set`, CONTROL_PLANE §5.1a) atomically in-process without restarting the listener or dropping healthy users.
-- **Session revocation:** removing a slot calls `KillSessions`, closing active TCP, QUIC/Hysteria2, and AWG peer state within ≤ 2s. `Sessions()` reports `(uid_N:d, inbound_tag, remote_addr_family)` without recording client IP addresses.
+`meshd` embeds `meshbox.Server` in the `server` profile. The higher-level C8 `ServerEngine.Apply(DesiredNode)` contract (ADR-0029) is implemented in `server/` on top of these primitives:
+
+- **Inbounds and endpoints:** `UpsertInbound(InboundSpec)`, `RemoveInbound(tag)`, `Inbounds()`, `InboundPort(tag)`. Built-in typed specs are `VLESSRealityInbound`, `Hysteria2Inbound`, and `AWGInbound`. `RawInboundSpec` and `V2RayTransportSpec` pass raw `sing-box` JSON directly (used, for example, for XHTTP).
+- **Online user management:** `AddUser`, `RemoveUser`, `ReplaceUsers`, and `Users` manage credentials keyed by `User.Key` (for example `<uid_N hex>:<d decimal>`) on `vless` and `hysteria2` inbounds without restarting the box. `ReplaceUsers` atomically replaces the full user list and rejects empty or duplicate keys and missing protocol credentials (`UUID` for VLESS, `Password` for Hysteria2).
+- **Online AWG peer management:** `AddAWGPeer`, `RemoveAWGPeer`, and `ReplaceAWGPeers` manage peers on running `wireguard`/AWG endpoints (`PublicKey` and `AllowedIPs` required).
+- **Live routing (`ApplyRouting`):** applies a `RoutingUpdate` (`Outbounds`, `Rules`, `Remove` — JSON objects and tags) without restarting the box:
+  1. Validate all outbound tags, rules, and removals with no side effects first.
+  2. Create and start new outbounds; roll them back on any failure.
+  3. Validate and atomically swap the route rule list via `Router.ReplaceRules`; roll back new outbounds on failure.
+  4. Close live sessions routed through outbounds listed in `Remove` (including sessions of unauthenticated inbounds).
+  5. Remove the retired outbounds, retrying those still referenced by a group removed later in the same pass. An error here is returned after the new routing is already in effect.
+- **Session inspection and revocation:** `Sessions()` returns `map[string][]SessionInfo` (`ID`, `UserKey`, `Inbound`, `InboundType`, `Network`, `OpenedAt` — **no client IP storage**; `remote_addr_family` is not currently recorded). `KillSessions(userKey)` closes tracked TCP/UDP/flow sessions and Hysteria2 QUIC sessions (tested ≤ 2 s).
+- **XHTTP server:** `sing-box-lx-0100-xhttp-server.patch` serves `stream-up` and `packet-up` only; `stream-one` and HTTP/3 are refused.
 
 ---
 
 ## 6. Client Integration and Xray Bridge
 
-- **Embedded `mesh` outbound (`client/engine`):** implements C10 `Dataplane`, queries `core/path` (`Decider.Route`) synchronously per connection, manages child hop lifecycles via `registry.CreateOutbound`, and attaches a custom dialer to read outer-socket `TCP_INFO` (CLIENT.md §3.3–§3.4).
-- **Xray conformance & exotic bridge (`mb_xray_bridge`):** Xray-core serves as the external conformance reference (VLESS/Reality/XHTTP compatibility) and an optional future bridge (`core.Dial`) for newly introduced Xray transports (e.g., VLESS Encryption / ML-KEM, Finalmask) before native porting into `meshbox`.
+- **Custom outbounds (`Options.RegisterOutbounds`):** allows assemblers (such as `client/engine`) to register custom outbound types before `Options.RawConfig` is parsed. `ParseOutbound(ctx, raw)` decodes a single outbound JSON object using the box's registries.
+- **Xray conformance & bridge (`mb_xray_bridge`):** *planned* — `mb_xray_bridge` is not present in `engine/` on `dev`. `tools/fetch-xray.sh` fetches the pinned Xray binary for future conformance tests.
 
 ---
 
 ## 7. Router Fast Path (OpenWrt)
 
-To sustain ~500+ Mbps VPN throughput and 1 Gbps LAN offload on router hardware (e.g., MT7981/MT7986, ADR-0008):
-
-```
-LAN ──► nftables (fw4 sets populated via DNS/IP)
-          ├── direct        ──► hardware/software flow offload (~1 Gbps)
-          ├── bulk tunnel   ──► kernel AmneziaWG module (~500+ Mbps)
-          └── hard classes  ──► meshbox (TPROXY / auto_redirect: XHTTP / Reality)
-```
-
-Direct and bulk-AWG traffic bypasses userspace Go `TUN`, keeping `meshbox` memory bounded (`GOMEMLIMIT`) for DPI-evading classes only. Constrained `≤128 MB` MIPS routers (`router-min`) omit Go entirely and run kernel AWG + `nftables`.
+*Planned / outside `engine/`:* target architecture for MT7981/MT7986 routers offloads direct traffic and kernel AmneziaWG while steering only hard DPI-evasion classes through `meshbox` (`TPROXY` / `auto_redirect`).
 
 ---
 
-## 8. Vendored Base, Patches, and Conformance
+## 8. Vendored Base, Patches, and Verification
 
-- `engine/third_party/fetch.sh` clones the pinned `sing-box-lx` commit (plus submodules) and `sing-quic` into git-ignored `engine/third_party/`, applying reproducible patches from `engine/patches/*.patch`.
-- **Conformance matrix (`make test-engine`, `make test-client`):** verifies `meshbox` client and server interoperability against pinned upstream `xray` (VLESS-Reality-Vision, XHTTP modes) and `sing-box` (Hysteria2), AmneziaWG userspace ↔ kernel compatibility, and ≤ 2s slot revocation.
+- `engine/third_party/fetch.sh` clones pinned `sing-box-lx` (`v1.14.9-lx.54`, `dc30a97840f0d3cf0887334927ad42ae5f942d10`, plus verified submodules) and downloads `sing-quic` (`v0.7.2-0.20261207120018-a512d1004402`) into git-ignored `engine/third_party/`, applying `engine/patches/*.patch`:
+  - `sing-box-lx-0001-online-users-managers-awg-v2ray.patch` — online inbound/endpoint start & remove, `Scope.CloseChild`, string-keyed VLESS/Hysteria2 users, AWG peer management, `v2ray` server transport registry
+  - `sing-box-lx-0100-xhttp-server.patch` — XHTTP server transport (`with_xhttp`, `stream-up`/`packet-up` only)
+  - `sing-box-lx-0200-live-route-rules.patch` — `Router.ReplaceRules` atomic rule table swap
+  - `sing-box-lx-0300-live-outbounds.patch` — `OutboundManager.StartOutbound` and `Remove`
+  - `sing-box-lx-0400-manager-snapshots.patch` — lock-protected snapshots in `Inbounds()` and `Outbounds()`
+  - `sing-quic-0001-hysteria2-users-and-sessions.patch` — Hysteria2 string-keyed users and `CloseUser`
+- **Existing tests (`engine/meshbox/`):** `box_test.go` (JSON config contract, `Box` lifecycle, `ParseOutbound`), `vless_test.go` (VLESS+Reality+Vision, concurrent user updates, `RawInboundSpec`), `hysteria2_test.go` (Hysteria2 QUIC/UDP kill, concurrent user updates), `awg_test.go` (basic AWG peer add/remove/replace and kill), and `routing_test.go` (`ApplyRouting` live swap, rollback/leak, unauthenticated inbound session teardown).
+- **Commands:** inside `engine/`, `make check`, `make test` (runs `TestVision*` separately with `-gcflags=all=-d=checkptr=0` under `-race`), `make test-profiles`, and `make test-xray` (`TestXray*` conformance tests are not yet added to `engine/meshbox/`). From the umbrella repository, `tools/agent-test engine ./meshbox/...` runs the package tests.
 
 ---
 
 ## 9. Licensing
 
-`engine/` (`meshbox`, derived from `sing-box` / `sing-box-lx`) is **GPL-3.0-or-later**. Consequently, binaries linking `engine/` in-process—`meshvpn` (`client/`) and `meshd`—are also **GPL-3.0-or-later**. `core/` and `spec/` remain independent modules without importing `engine/` (ADR-0012, ADR-0029).
+`engine/` (`meshbox`, derived from `sing-box` / `sing-box-lx`) is **GPL-3.0-or-later**. Binaries linking `engine/` in-process — `meshvpn` (`client/`) and `meshd` (`server/`) — are also **GPL-3.0-or-later**. `core/` and `spec/` remain independent modules without importing `engine/` (ADR-0012, ADR-0029).

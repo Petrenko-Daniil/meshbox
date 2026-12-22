@@ -1,0 +1,133 @@
+--- a/vless/vision.go
++++ b/vless/vision.go
+@@ -37,13 +37,14 @@
+ 
+ type VisionConn struct {
+ 	net.Conn
+-	reader      *bufio.ChunkReader
+-	writer      N.VectorisedWriter
+-	writeAccess sync.Mutex
+-	input       *bytes.Reader
+-	rawInput    *bytes.Buffer
+-	netConn     net.Conn
+-	logger      logger.Logger
++	reader       *bufio.ChunkReader
++	writer       N.VectorisedWriter
++	writeAccess  sync.Mutex
++	filterAccess sync.Mutex
++	input        *bytes.Reader
++	rawInput     *bytes.Buffer
++	netConn      net.Conn
++	logger       logger.Logger
+ 
+ 	userUUID               [16]byte
+ 	isTLS                  bool
+@@ -138,7 +139,7 @@
+ 			}
+ 			bufferBytes = chunkBuffer.Bytes()
+ 		}
+-		if c.withinPaddingBuffers || c.numberOfPacketToFilter > 0 {
++		if c.withinPaddingBuffers || c.needFilter() {
+ 			buffers := c.unPadding(bufferBytes)
+ 			if chunkBuffer != nil {
+ 				chunkBuffer.Reset()
+@@ -176,13 +177,13 @@
+ 			} else {
+ 				c.withinPaddingBuffers = false
+ 			}
+-			if c.numberOfPacketToFilter > 0 {
++			if c.needFilter() {
+ 				c.filterTLS(buf.ToSliceMulti(buffers))
+ 			}
+ 			c.remainingBuffers = buffers
+ 			continue
+ 		} else {
+-			if c.numberOfPacketToFilter > 0 {
++			if c.needFilter() {
+ 				c.filterTLS([][]byte{bufferBytes})
+ 			}
+ 			if chunkBuffer != nil {
+@@ -198,30 +199,36 @@
+ func (c *VisionConn) Write(p []byte) (n int, err error) {
+ 	c.writeAccess.Lock()
+ 	defer c.writeAccess.Unlock()
++	c.filterAccess.Lock()
+ 	if c.numberOfPacketToFilter > 0 {
+-		c.filterTLS([][]byte{p})
++		c.filterTLSLocked([][]byte{p})
+ 	}
++	isTLS := c.isTLS
++	isTLS12orAbove := c.isTLS12orAbove
++	enableXTLS := c.enableXTLS
++	numberOfPacketToFilter := c.numberOfPacketToFilter
++	c.filterAccess.Unlock()
+ 	if c.isPadding {
+ 		inputLen := len(p)
+ 		buffers := reshapeBuffer(p)
+ 		var specIndex int
+ 		for i, buffer := range buffers {
+-			if c.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
++			if isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
+ 				var command byte = commandPaddingEnd
+-				if c.enableXTLS {
++				if enableXTLS {
+ 					c.directWrite.Store(true)
+ 					specIndex = i
+ 					command = commandPaddingDirect
+ 				}
+ 				c.isPadding = false
+-				buffers[i] = c.padding(buffer, command)
++				buffers[i] = c.padding(buffer, command, isTLS)
+ 				break
+-			} else if !c.isTLS12orAbove && c.numberOfPacketToFilter <= 1 {
++			} else if !isTLS12orAbove && numberOfPacketToFilter <= 1 {
+ 				c.isPadding = false
+-				buffers[i] = c.padding(buffer, commandPaddingEnd)
++				buffers[i] = c.padding(buffer, commandPaddingEnd, isTLS)
+ 				break
+ 			}
+-			buffers[i] = c.padding(buffer, commandPaddingContinue)
++			buffers[i] = c.padding(buffer, commandPaddingContinue, isTLS)
+ 		}
+ 		if c.directWrite.Load() {
+ 			encryptedBuffer := buffers[:specIndex+1]
+@@ -251,7 +258,23 @@
+ 	}
+ }
+ 
++func (c *VisionConn) needFilter() bool {
++	c.filterAccess.Lock()
++	need := c.numberOfPacketToFilter > 0
++	c.filterAccess.Unlock()
++	return need
++}
++
+ func (c *VisionConn) filterTLS(buffers [][]byte) {
++	c.filterAccess.Lock()
++	defer c.filterAccess.Unlock()
++	if c.numberOfPacketToFilter <= 0 {
++		return
++	}
++	c.filterTLSLocked(buffers)
++}
++
++func (c *VisionConn) filterTLSLocked(buffers [][]byte) {
+ 	for _, buffer := range buffers {
+ 		c.numberOfPacketToFilter--
+ 		if len(buffer) > 6 {
+@@ -301,13 +324,13 @@
+ 	}
+ }
+ 
+-func (c *VisionConn) padding(buffer *buf.Buffer, command byte) *buf.Buffer {
++func (c *VisionConn) padding(buffer *buf.Buffer, command byte, isTLS bool) *buf.Buffer {
+ 	contentLen := 0
+ 	paddingLen := 0
+ 	if buffer != nil {
+ 		contentLen = buffer.Len()
+ 	}
+-	if contentLen < 900 && c.isTLS {
++	if contentLen < 900 && isTLS {
+ 		l, _ := rand.Int(rand.Reader, big.NewInt(500))
+ 		paddingLen = int(l.Int64()) + 900 - contentLen
+ 	} else {

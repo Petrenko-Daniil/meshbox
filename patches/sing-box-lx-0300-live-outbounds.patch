@@ -1,0 +1,105 @@
+diff --git a/adapter/outbound/manager.go b/adapter/outbound/manager.go
+--- a/adapter/outbound/manager.go
++++ b/adapter/outbound/manager.go
+@@ -24,6 +24,9 @@
+ 	outboundByTag   map[string]adapter.Outbound
+ 	defaultOutbound adapter.Outbound
+ 	sortedOutbounds []adapter.Outbound
++	// scope is the lifecycle scope of the box, set at StartStateInitialize; online
++	// StartOutbound and Remove use it (meshvpn patch: live outbounds).
++	scope *adapter.Scope
+ }
+ 
+ func NewManager(registry adapter.OutboundRegistry, endpoint adapter.EndpointManager, defaultTag string) *Manager {
+@@ -63,9 +66,12 @@
+ }
+ 
+ func (m *Manager) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+-	m.access.RLock()
++	m.access.Lock()
++	if stage == adapter.StartStateInitialize {
++		m.scope = scope
++	}
+ 	sortedOutbounds := m.sortedOutbounds
+-	m.access.RUnlock()
++	m.access.Unlock()
+ 	for _, outbound := range sortedOutbounds {
+ 		if endpoint, isEndpoint := outbound.(adapter.Endpoint); isEndpoint {
+ 			if stage == adapter.StartStateStart {
+@@ -162,6 +168,76 @@
+ 	return m.defaultOutbound
+ }
+ 
++// StartOutbound runs the lifecycle stages of an outbound created on a running
++// box (Create then StartOutbound), the online counterpart of Start. Its
++// dependencies must already exist; on failure the outbound is closed and
++// removed again.
++func (m *Manager) StartOutbound(tag string) error {
++	m.access.RLock()
++	outbound, loaded := m.outboundByTag[tag]
++	scope := m.scope
++	m.access.RUnlock()
++	if !loaded {
++		return E.New("outbound not found: ", tag)
++	}
++	for _, dependency := range outbound.Dependencies() {
++		if _, found := m.Outbound(dependency); !found {
++			return E.New("outbound ", tag, ": dependency not found: ", dependency)
++		}
++	}
++	lifecycle, isLifecycle := outbound.(adapter.Lifecycle)
++	if !isLifecycle || scope == nil {
++		return nil
++	}
++	name := "outbound/" + outbound.Type() + "[" + outbound.Tag() + "]"
++	for _, stage := range adapter.ListStartStages {
++		if err := scope.Start(name, lifecycle, stage); err != nil {
++			_ = m.Remove(tag)
++			return err
++		}
++	}
++	return nil
++}
++
++// Remove detaches the outbound tag from the box and closes it. The default
++// outbound and outbounds that another outbound depends on (a detour, a group
++// member) cannot be removed. Routes that name the tag must be replaced first:
++// the router checks them when it swaps its rules.
++func (m *Manager) Remove(tag string) error {
++	m.access.Lock()
++	outbound, loaded := m.outboundByTag[tag]
++	if !loaded {
++		m.access.Unlock()
++		return nil
++	}
++	if outbound == m.defaultOutbound {
++		m.access.Unlock()
++		return E.New("outbound is the default outbound: ", tag)
++	}
++	for _, other := range m.outbounds {
++		if other != outbound && slices.Contains(other.Dependencies(), tag) {
++			m.access.Unlock()
++			return E.New("outbound ", tag, " is used by ", other.Tag())
++		}
++	}
++	delete(m.outboundByTag, tag)
++	m.outbounds = slices.DeleteFunc(slices.Clone(m.outbounds), func(it adapter.Outbound) bool {
++		return it == outbound
++	})
++	m.sortedOutbounds = slices.DeleteFunc(slices.Clone(m.sortedOutbounds), func(it adapter.Outbound) bool {
++		return it == outbound
++	})
++	scope := m.scope
++	m.access.Unlock()
++	if scope == nil {
++		return nil
++	}
++	if lifecycle, isLifecycle := outbound.(adapter.Lifecycle); isLifecycle {
++		return scope.CloseChild(lifecycle)
++	}
++	return nil
++}
++
+ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, inboundType string, options any) error {
+ 	if tag == "" {
+ 		return os.ErrInvalid

@@ -2,7 +2,7 @@
 
 Server side of the XHTTP transport for meshbox, on top of sing-box-lx
 `v1.14.9-lx.54` (`dc30a97840f0d3cf0887334927ad42ae5f942d10`). Applied by the
-engine fetch script (`git apply`, patches in name order).
+engine fetch script (`patch -p1`, patches in name order).
 
 ## What it changes
 
@@ -36,7 +36,7 @@ engine fetch script (`git apply`, patches in name order).
   reorder, limits, GC, stream-up).
 
 Conformance against the pinned Xray client and our client:
-the XHTTP server conformance tests of the MeshVPN client.
+`meshbox/xray_xhttp_test.go` (`make test-xray`) and the XHTTP server conformance tests of the MeshVPN client.
 
 ## Clients
 

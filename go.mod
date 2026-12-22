@@ -188,5 +188,6 @@ replace (
 	github.com/sagernet/sing-box => ./third_party/sing-box-lx
 	github.com/sagernet/sing-quic => ./third_party/sing-quic
 	github.com/sagernet/sing-tun => ./third_party/sing-box-lx/submodules/sing-tun
+	github.com/sagernet/sing-vmess => ./third_party/sing-vmess
 	github.com/sagernet/wireguard-go => ./third_party/sing-box-lx/submodules/wireguard-go
 )

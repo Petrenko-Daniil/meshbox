@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Fetches the engine bases (sing-box-lx and sing-quic) at pinned revisions
+# Fetches the engine bases (sing-box-lx, sing-quic, and sing-vmess) at pinned revisions
 # into engine/third_party/ (git-ignored) and applies engine/patches/*.patch.
 # engine/go.mod replaces github.com/sagernet/sing-box, lx's four local
-# submodules, and github.com/sagernet/sing-quic with paths under this
-# directory (ADR-0023).
+# submodules, github.com/sagernet/sing-quic, and github.com/sagernet/sing-vmess
+# with paths under this directory (ADR-0023).
 #
 # Integrity: sing-box-lx and its submodules are verified with `git rev-parse`;
-# sing-quic is downloaded via `go mod download` (verified by engine/go.sum);
+# sing-quic and sing-vmess are downloaded via `go mod download` (verified by engine/go.sum);
 # patches are hashed into the stamp files so any patch change re-applies cleanly.
 #
 # Idempotent and offline after the first successful run: a stamp file with
@@ -18,6 +18,7 @@ engine_dir="$(cd "$here/.." && pwd)"
 patches_dir="$engine_dir/patches"
 dest="$here/sing-box-lx"
 quic_dest="$here/sing-quic"
+vmess_dest="$here/sing-vmess"
 
 LX_REPO=https://github.com/Leadaxe/sing-box-lx
 LX_TAG=v1.14.9-lx.54
@@ -33,6 +34,9 @@ SUBMODULES=(
 
 SING_QUIC_MOD="github.com/sagernet/sing-quic"
 SING_QUIC_VER="v0.7.2-0.20261207120018-a512d1004402"
+
+SING_VMESS_MOD="github.com/sagernet/sing-vmess"
+SING_VMESS_VER="v0.2.9-0.20261130040717-f97239c0f17e"
 
 patch_hashes() {
   local prefix="$1"
@@ -53,6 +57,11 @@ lx_stamp_text() {
 quic_stamp_text() {
   printf '%s@%s\n' "$SING_QUIC_MOD" "$SING_QUIC_VER"
   patch_hashes "sing-quic"
+}
+
+vmess_stamp_text() {
+  printf '%s@%s\n' "$SING_VMESS_MOD" "$SING_VMESS_VER"
+  patch_hashes "sing-vmess"
 }
 
 apply_patches() {
@@ -132,4 +141,21 @@ if [[ "$force" == "-f" || ! -f "$quic_dest/.meshvpn-stamp" ]] || [[ "$(cat "$qui
   mv "$qtmp" "$quic_dest"
   trap - EXIT
   echo "fetch: sing-quic ready in $quic_dest" >&2
+fi
+
+# 3. sing-vmess
+if [[ "$force" == "-f" || ! -f "$vmess_dest/.meshvpn-stamp" ]] || [[ "$(cat "$vmess_dest/.meshvpn-stamp")" != "$(vmess_stamp_text)" ]]; then
+  vmess_src="$(cd "$engine_dir" && GOWORK=off go mod download -json "$SING_VMESS_MOD@$SING_VMESS_VER" | python3 -c 'import json,sys; print(json.load(sys.stdin)["Dir"])')"
+  [[ -d "$vmess_src" ]] || { echo "fetch: missing downloaded sing-vmess dir: $vmess_src" >&2; exit 1; }
+  vtmp="$here/.sing-vmess.tmp"
+  rm -rf "$vtmp"
+  trap 'rm -rf "$vtmp"' EXIT
+  cp -a "$vmess_src" "$vtmp"
+  chmod -R u+w "$vtmp"
+  apply_patches "$vtmp" "sing-vmess"
+  vmess_stamp_text >"$vtmp/.meshvpn-stamp"
+  rm -rf "$vmess_dest"
+  mv "$vtmp" "$vmess_dest"
+  trap - EXIT
+  echo "fetch: sing-vmess ready in $vmess_dest" >&2
 fi

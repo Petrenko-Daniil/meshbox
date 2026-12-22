@@ -5,6 +5,13 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/sagernet/sing-box/adapter"
+	tun "github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/control"
+	"github.com/sagernet/sing/common/logger"
+	"github.com/sagernet/sing/common/x/list"
+	"github.com/sagernet/sing/service"
 )
 
 func TestBoxLifecycleAndParseOutbound(t *testing.T) {
@@ -185,5 +192,59 @@ func TestNewServerRawConfigContract(t *testing.T) {
 	_, err = NewServer(ServerConfig{RawConfig: bad})
 	if err == nil || !strings.HasPrefix(err.Error(), wantPrefix) {
 		t.Fatalf("NewServer invalid RawConfig err = %v, want prefix %q", err, wantPrefix)
+	}
+}
+
+type fakePlatformInterface struct {
+	adapter.PlatformInterface
+	initCalled bool
+}
+
+func (f *fakePlatformInterface) Initialize(adapter.NetworkManager) error {
+	f.initCalled = true
+	return nil
+}
+func (*fakePlatformInterface) UsePlatformAutoDetectInterfaceControl() bool { return true }
+func (*fakePlatformInterface) AutoDetectInterfaceControl(int) error        { return nil }
+func (*fakePlatformInterface) UsePlatformInterface() bool                  { return false }
+func (*fakePlatformInterface) UsePlatformDefaultInterfaceMonitor() bool    { return true }
+func (*fakePlatformInterface) CreateDefaultInterfaceMonitor(logger.Logger) tun.DefaultInterfaceMonitor {
+	return &noopInterfaceMonitor{}
+}
+func (*fakePlatformInterface) UsePlatformNetworkInterfaces() bool { return false }
+func (*fakePlatformInterface) UnderNetworkExtension() bool        { return false }
+func (*fakePlatformInterface) UnderAppStore() bool                { return false }
+func (*fakePlatformInterface) UsePlatformWIFIMonitor() bool       { return false }
+
+type noopInterfaceMonitor struct{}
+
+func (*noopInterfaceMonitor) Start() error                         { return nil }
+func (*noopInterfaceMonitor) Close() error                         { return nil }
+func (*noopInterfaceMonitor) DefaultInterface() *control.Interface { return nil }
+func (*noopInterfaceMonitor) OverrideAndroidVPN() bool             { return false }
+func (*noopInterfaceMonitor) AndroidVPNEnabled() bool              { return false }
+func (*noopInterfaceMonitor) RegisterCallback(tun.DefaultInterfaceUpdateCallback) *list.Element[tun.DefaultInterfaceUpdateCallback] {
+	return nil
+}
+func (*noopInterfaceMonitor) UnregisterCallback(*list.Element[tun.DefaultInterfaceUpdateCallback]) {}
+func (*noopInterfaceMonitor) RegisterMyInterface(string)                                           {}
+func (*noopInterfaceMonitor) MyInterfaces() []string                                               { return nil }
+
+func TestNewPlatformInterface(t *testing.T) {
+	pi := &fakePlatformInterface{}
+	raw := []byte(`{"log":{"level":"error"},"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct","auto_detect_interface":true}}`)
+	b, err := New(Options{RawConfig: raw, PlatformInterface: pi})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	if service.FromContext[adapter.PlatformInterface](b.Context()) != pi {
+		t.Fatal("PlatformInterface was not registered in box context")
+	}
+	if !pi.initCalled {
+		t.Fatal("PlatformInterface.Initialize was not called")
+	}
+	if err := b.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
 	}
 }

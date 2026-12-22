@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/option"
 	sjson "github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/service"
 )
 
 // Options configures a meshbox Box instance.
@@ -23,6 +24,10 @@ type Options struct {
 	// RegisterOutbounds, if non-nil, is called before parsing RawConfig so
 	// callers (such as client/engine) can register custom outbound types.
 	RegisterOutbounds func(*outbound.Registry)
+	// PlatformInterface, if non-nil, is registered in the box context
+	// before box.New so the platform (for example Android VpnService) can
+	// supply an external TUN file descriptor and protect outbound sockets.
+	PlatformInterface adapter.PlatformInterface
 }
 
 // Box wraps an embedded sing-box-lx instance and its lifecycle context.
@@ -42,6 +47,9 @@ func New(opts Options) (*Box, error) {
 		opts.RegisterOutbounds(outbounds)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	if opts.PlatformInterface != nil {
+		ctx = service.ContextWith[adapter.PlatformInterface](ctx, opts.PlatformInterface)
+	}
 	ctx = box.Context(ctx,
 		include.InboundRegistry(),
 		outbounds,

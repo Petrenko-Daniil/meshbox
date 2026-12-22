@@ -10,7 +10,9 @@ import (
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
+	R "github.com/sagernet/sing-box/route/rule"
 	sjson "github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -62,12 +64,14 @@ type Server struct {
 	box     *Box
 	tracker *sessionTracker
 
-	mu      sync.Mutex
-	started bool
-	closed  bool
-	entries map[string]managedEntry
-	users   map[string][]User
-	awgPeer map[string][]AWGPeer
+	mu        sync.Mutex
+	started   bool
+	starting  bool
+	startDone chan struct{}
+	closed    bool
+	entries   map[string]managedEntry
+	users     map[string][]User
+	awgPeer   map[string][]AWGPeer
 	// awgIPs maps endpoint tag -> peer prefix -> userKey for session attribution.
 	awgIPs map[string][]awgPrefixOwner
 }
@@ -110,8 +114,30 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		awgIPs:  make(map[string][]awgPrefixOwner),
 	}
 	s.tracker = newSessionTracker(s.resolveAWGUser)
+	s.tracker.isUserAllowed = s.isUserAllowed
+	s.tracker.outboundExists = s.outboundExists
 	b.Router().AppendTracker(s.tracker)
 	return s, nil
+}
+
+func (s *Server) isUserAllowed(inboundTag, userKey string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[inboundTag]
+	if !ok || entry.isEndpoint || (entry.typ != "vless" && entry.typ != "hysteria2") {
+		return true
+	}
+	for _, u := range s.users[inboundTag] {
+		if u.Key == userKey {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) outboundExists(tag string) bool {
+	_, ok := s.box.Outbound().Outbound(tag)
+	return ok
 }
 
 func (s *Server) resolveAWGUser(inboundTag string, source netip.Addr) string {
@@ -131,23 +157,39 @@ func (s *Server) resolveAWGUser(inboundTag string, source netip.Addr) string {
 
 // Start starts the server box and any inbounds already registered.
 func (s *Server) Start() error {
-	s.mu.Lock()
-	if s.closed {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return errors.New("meshbox: server is closed")
+		}
+		if s.started {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.starting {
+			done := s.startDone
+			s.mu.Unlock()
+			<-done
+			continue
+		}
+		done := make(chan struct{})
+		s.starting = true
+		s.startDone = done
 		s.mu.Unlock()
-		return errors.New("meshbox: server is closed")
-	}
-	if s.started {
+
+		err := s.box.Start()
+
+		s.mu.Lock()
+		s.starting = false
+		s.startDone = nil
+		if err == nil {
+			s.started = true
+		}
+		close(done)
 		s.mu.Unlock()
-		return nil
-	}
-	s.mu.Unlock()
-	if err := s.box.Start(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.started = true
-	s.mu.Unlock()
-	return nil
 }
 
 // Close shuts down the server box and all inbounds/sessions.
@@ -158,8 +200,14 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
+	done := s.startDone
 	s.mu.Unlock()
-	return s.box.Close()
+	if done != nil {
+		<-done
+	}
+	err := s.box.Close()
+	s.tracker.killAll()
+	return err
 }
 
 // Box returns the underlying meshbox Box.
@@ -177,6 +225,12 @@ func (s *Server) UpsertInbound(spec InboundSpec) error {
 	}
 
 	s.mu.Lock()
+	for s.starting {
+		done := s.startDone
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
+	}
 	defer s.mu.Unlock()
 	if s.closed {
 		return errors.New("meshbox: server is closed")
@@ -189,6 +243,14 @@ func (s *Server) UpsertInbound(spec InboundSpec) error {
 	raw, err := spec.buildJSON(port)
 	if err != nil {
 		return err
+	}
+	if port == 0 {
+		var lp struct {
+			ListenPort uint16 `json:"listen_port"`
+		}
+		if json.Unmarshal(raw, &lp) == nil {
+			port = lp.ListenPort
+		}
 	}
 
 	if spec.isEndpoint() {
@@ -217,6 +279,27 @@ func (s *Server) UpsertInbound(spec InboundSpec) error {
 		s.entries[tag] = managedEntry{typ: epOpt.Type, isEndpoint: true, port: port}
 		if awg, ok := spec.(AWGInbound); ok {
 			s.setAWGPeersLocked(tag, awg.Peers)
+		} else if wgOpt, ok := epOpt.Options.(*option.WireGuardEndpointOptions); ok {
+			peers := make([]AWGPeer, 0, len(wgOpt.Peers))
+			for _, p := range wgOpt.Peers {
+				ep := ""
+				if p.Address != "" {
+					if p.Port > 0 {
+						ep = net.JoinHostPort(p.Address, fmt.Sprintf("%d", p.Port))
+					} else {
+						ep = p.Address
+					}
+				}
+				peers = append(peers, AWGPeer{
+					PublicKey:           p.PublicKey,
+					PreSharedKey:        p.PreSharedKey,
+					AllowedIPs:          slices.Clone(p.AllowedIPs),
+					Endpoint:            ep,
+					PersistentKeepalive: string(p.PersistentKeepaliveInterval),
+					Reserved:            slices.Clone(p.Reserved),
+				})
+			}
+			s.setAWGPeersLocked(tag, peers)
 		}
 		return nil
 	}
@@ -248,6 +331,21 @@ func (s *Server) UpsertInbound(spec InboundSpec) error {
 		s.users[tag] = slices.Clone(v.Users)
 	case Hysteria2Inbound:
 		s.users[tag] = slices.Clone(v.Users)
+	default:
+		switch opts := inOpt.Options.(type) {
+		case *option.VLESSInboundOptions:
+			users := make([]User, 0, len(opts.Users))
+			for _, u := range opts.Users {
+				users = append(users, User{Key: u.Name, UUID: u.UUID, Flow: u.Flow})
+			}
+			s.users[tag] = users
+		case *option.Hysteria2InboundOptions:
+			users := make([]User, 0, len(opts.Users))
+			for _, u := range opts.Users {
+				users = append(users, User{Key: u.Name, Password: u.Password})
+			}
+			s.users[tag] = users
+		}
 	}
 	return nil
 }
@@ -278,6 +376,8 @@ func (s *Server) removeLocked(tag string) error {
 		delete(s.users, tag)
 	}
 	delete(s.entries, tag)
+	s.tracker.authRev.Add(1)
+	s.tracker.killInbound(tag)
 	return nil
 }
 
@@ -406,6 +506,7 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 		}
 		updater.UpdateUsers(vlessUsers)
 		s.users[tag] = users
+		s.tracker.authRev.Add(1)
 		return nil
 	case "hysteria2":
 		updater, ok := in.(hysteria2UserUpdater)
@@ -421,6 +522,7 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 		}
 		updater.UpdateUsers(hyUsers)
 		s.users[tag] = users
+		s.tracker.authRev.Add(1)
 		return nil
 	default:
 		return fmt.Errorf("meshbox: inbound %q (%s) does not support user management", tag, entry.typ)
@@ -529,10 +631,11 @@ func (s *Server) setAWGPeersLocked(tag string, peers []AWGPeer) {
 			continue
 		}
 		for _, pfx := range p.AllowedIPs {
-			owners = append(owners, awgPrefixOwner{prefix: pfx, userKey: p.UserKey})
+			owners = append(owners, awgPrefixOwner{prefix: pfx.Masked(), userKey: p.UserKey})
 		}
 	}
 	s.awgIPs[tag] = owners
+	s.tracker.authRev.Add(1)
 }
 
 func toOptionWGPeer(p AWGPeer) (option.WireGuardPeer, error) {
@@ -735,6 +838,40 @@ func (s *Server) ApplyRouting(u RoutingUpdate) error {
 		}
 		removed[tag] = struct{}{}
 	}
+	if len(removed) > 0 {
+		if def := s.box.Outbound().Default(); def != nil {
+			if _, drop := removed[def.Tag()]; drop {
+				return fmt.Errorf("meshbox: cannot remove default outbound %q", def.Tag())
+			}
+		}
+		for _, other := range s.box.Outbound().Outbounds() {
+			if _, drop := removed[other.Tag()]; drop {
+				continue
+			}
+			for _, dep := range other.Dependencies() {
+				if _, drop := removed[dep]; drop {
+					return fmt.Errorf("meshbox: outbound %q is still used by %q", dep, other.Tag())
+				}
+			}
+		}
+		if rules != nil {
+			for i, r := range rules {
+				if tag := ruleOutboundTagOption(r); tag != "" {
+					if _, drop := removed[tag]; drop {
+						return fmt.Errorf("meshbox: new rule[%d] still references removed outbound %q", i, tag)
+					}
+				}
+			}
+		} else if rr, ok := router.(interface{ Rules() []adapter.Rule }); ok {
+			for i, r := range rr.Rules() {
+				if tag := ruleOutboundTagAdapter(r); tag != "" {
+					if _, drop := removed[tag]; drop {
+						return fmt.Errorf("meshbox: rule[%d] still references removed outbound %q", i, tag)
+					}
+				}
+			}
+		}
+	}
 
 	// 1. Create and start the new outbounds; roll back on any failure.
 	var created []string
@@ -754,6 +891,16 @@ func (s *Server) ApplyRouting(u RoutingUpdate) error {
 			rollback()
 			return fmt.Errorf("meshbox: start outbound %q: %w", o.Tag, err)
 		}
+		if len(removed) > 0 {
+			if out, ok := s.box.Outbound().Outbound(o.Tag); ok {
+				for _, dep := range out.Dependencies() {
+					if _, drop := removed[dep]; drop {
+						rollback()
+						return fmt.Errorf("meshbox: outbound %q is still used by %q", dep, o.Tag)
+					}
+				}
+			}
+		}
 	}
 
 	// 2. Swap the rules in one step (validated and started by the router).
@@ -764,8 +911,13 @@ func (s *Server) ApplyRouting(u RoutingUpdate) error {
 		}
 	}
 
-	// 3. Close the sessions routed through the outbounds being retired.
-	s.tracker.killOutbounds(removed)
+	// 3. Mark retired outbounds so in-flight routes cannot slip through, then
+	// close the live sessions routed through them.
+	if len(removed) > 0 {
+		s.tracker.beginRetire(removed)
+		defer s.tracker.endRetire(removed)
+		s.tracker.killOutbounds(removed)
+	}
 
 	// 4. Remove the old outbounds, retrying those still referenced by a group
 	// that is removed later in the pass.
@@ -785,4 +937,32 @@ func (s *Server) ApplyRouting(u RoutingUpdate) error {
 		pending = next
 	}
 	return nil
+}
+
+func ruleOutboundTagOption(r option.Rule) string {
+	var action option.RuleAction
+	if r.Type == C.RuleTypeLogical {
+		action = r.LogicalOptions.RuleAction
+	} else {
+		action = r.DefaultOptions.RuleAction
+	}
+	switch action.Action {
+	case "", C.RuleActionTypeRoute:
+		return action.RouteOptions.Outbound
+	case C.RuleActionTypeBypass:
+		return action.BypassOptions.Outbound
+	default:
+		return ""
+	}
+}
+
+func ruleOutboundTagAdapter(r adapter.Rule) string {
+	switch action := r.Action().(type) {
+	case *R.RuleActionRoute:
+		return action.Outbound
+	case *R.RuleActionBypass:
+		return action.Outbound
+	default:
+		return ""
+	}
 }

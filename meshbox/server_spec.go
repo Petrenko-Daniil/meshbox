@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/netip"
 	"time"
+
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 // InboundSpec describes a server inbound or WireGuard/AWG endpoint managed by
@@ -359,7 +361,11 @@ func awgPeerJSONMap(p AWGPeer) (map[string]any, error) {
 		pm["pre_shared_key"] = p.PreSharedKey
 	}
 	if p.Endpoint != "" {
-		pm["address"] = p.Endpoint
+		sa := M.ParseSocksaddr(p.Endpoint)
+		pm["address"] = sa.AddrString()
+		if sa.Port > 0 {
+			pm["port"] = sa.Port
+		}
 	}
 	if p.PersistentKeepalive != "" {
 		pm["persistent_keepalive_interval"] = p.PersistentKeepalive

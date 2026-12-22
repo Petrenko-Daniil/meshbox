@@ -32,12 +32,16 @@ type activeSession struct {
 }
 
 type sessionTracker struct {
-	nextID  atomic.Uint64
-	resolve func(inbound string, source netip.Addr) string
+	nextID         atomic.Uint64
+	authRev        atomic.Uint64
+	resolve        func(inbound string, source netip.Addr) string
+	isUserAllowed  func(inbound, userKey string) bool
+	outboundExists func(tag string) bool
 
 	mu       sync.Mutex
 	sessions map[uint64]*activeSession
 	byUser   map[string]map[uint64]*activeSession
+	retiring map[string]int
 }
 
 func newSessionTracker(resolve func(inbound string, source netip.Addr) string) *sessionTracker {
@@ -45,6 +49,7 @@ func newSessionTracker(resolve func(inbound string, source netip.Addr) string) *
 		resolve:  resolve,
 		sessions: make(map[uint64]*activeSession),
 		byUser:   make(map[string]map[uint64]*activeSession),
+		retiring: make(map[string]int),
 	}
 }
 
@@ -58,7 +63,29 @@ func (t *sessionTracker) userFor(metadata adapter.InboundContext) string {
 	return ""
 }
 
-func (t *sessionTracker) addWithID(id uint64, userKey string, metadata adapter.InboundContext, network string, outbound string, closeFn func()) {
+func (t *sessionTracker) beginRetire(tags map[string]struct{}) {
+	t.mu.Lock()
+	for tag := range tags {
+		t.retiring[tag]++
+	}
+	t.authRev.Add(1)
+	t.mu.Unlock()
+}
+
+func (t *sessionTracker) endRetire(tags map[string]struct{}) {
+	t.mu.Lock()
+	for tag := range tags {
+		if n := t.retiring[tag]; n <= 1 {
+			delete(t.retiring, tag)
+		} else {
+			t.retiring[tag] = n - 1
+		}
+	}
+	t.authRev.Add(1)
+	t.mu.Unlock()
+}
+
+func (t *sessionTracker) addIfAllowed(id uint64, userKey string, metadata adapter.InboundContext, network string, outbound string, closeFn func()) bool {
 	s := &activeSession{
 		outbound: outbound,
 		info: SessionInfo{
@@ -71,32 +98,53 @@ func (t *sessionTracker) addWithID(id uint64, userKey string, metadata adapter.I
 		},
 		close: closeFn,
 	}
-	t.mu.Lock()
-	t.sessions[id] = s
-	if userKey != "" {
-		u := t.byUser[userKey]
-		if u == nil {
-			u = make(map[uint64]*activeSession)
-			t.byUser[userKey] = u
+	for {
+		rev := t.authRev.Load()
+		if outbound != "" && t.outboundExists != nil && !t.outboundExists(outbound) {
+			return false
 		}
-		u[id] = s
+		if userKey != "" && t.isUserAllowed != nil && !t.isUserAllowed(metadata.Inbound, userKey) {
+			return false
+		}
+		t.mu.Lock()
+		if t.authRev.Load() != rev {
+			t.mu.Unlock()
+			continue
+		}
+		if outbound != "" && t.retiring[outbound] > 0 {
+			t.mu.Unlock()
+			return false
+		}
+		t.sessions[id] = s
+		if userKey != "" {
+			u := t.byUser[userKey]
+			if u == nil {
+				u = make(map[uint64]*activeSession)
+				t.byUser[userKey] = u
+			}
+			u[id] = s
+		}
+		t.mu.Unlock()
+		return true
 	}
-	t.mu.Unlock()
+}
+
+func (t *sessionTracker) removeLocked(id uint64, s *activeSession) {
+	delete(t.sessions, id)
+	if s.info.UserKey != "" {
+		if u := t.byUser[s.info.UserKey]; u != nil {
+			delete(u, id)
+			if len(u) == 0 {
+				delete(t.byUser, s.info.UserKey)
+			}
+		}
+	}
 }
 
 func (t *sessionTracker) remove(id uint64) {
 	t.mu.Lock()
-	s, ok := t.sessions[id]
-	if ok {
-		delete(t.sessions, id)
-		if s.info.UserKey != "" {
-			if u := t.byUser[s.info.UserKey]; u != nil {
-				delete(u, id)
-				if len(u) == 0 {
-					delete(t.byUser, s.info.UserKey)
-				}
-			}
-		}
+	if s, ok := t.sessions[id]; ok {
+		t.removeLocked(id, s)
 	}
 	t.mu.Unlock()
 }
@@ -128,16 +176,43 @@ func (t *sessionTracker) killOutbounds(tags map[string]struct{}) int {
 			continue
 		}
 		toKill = append(toKill, s)
-		delete(t.sessions, id)
-		if s.info.UserKey != "" {
-			if u := t.byUser[s.info.UserKey]; u != nil {
-				delete(u, id)
-				if len(u) == 0 {
-					delete(t.byUser, s.info.UserKey)
-				}
-			}
-		}
+		t.removeLocked(id, s)
 	}
+	t.mu.Unlock()
+	for _, s := range toKill {
+		s.close()
+	}
+	return len(toKill)
+}
+
+func (t *sessionTracker) killInbound(tag string) int {
+	if tag == "" {
+		return 0
+	}
+	t.mu.Lock()
+	var toKill []*activeSession
+	for id, s := range t.sessions {
+		if s.info.Inbound != tag {
+			continue
+		}
+		toKill = append(toKill, s)
+		t.removeLocked(id, s)
+	}
+	t.mu.Unlock()
+	for _, s := range toKill {
+		s.close()
+	}
+	return len(toKill)
+}
+
+func (t *sessionTracker) killAll() int {
+	t.mu.Lock()
+	toKill := make([]*activeSession, 0, len(t.sessions))
+	for _, s := range t.sessions {
+		toKill = append(toKill, s)
+	}
+	clear(t.sessions)
+	clear(t.byUser)
 	t.mu.Unlock()
 	for _, s := range toKill {
 		s.close()
@@ -184,7 +259,10 @@ func (t *sessionTracker) RoutedConnection(_ context.Context, conn net.Conn, meta
 			t.remove(id)
 		},
 	}
-	t.addWithID(id, userKey, metadata, N.NetworkTCP, outTag, func() { _ = tc.Close() })
+	if !t.addIfAllowed(id, userKey, metadata, N.NetworkTCP, outTag, func() { _ = tc.Close() }) {
+		_ = tc.Close()
+		return tc
+	}
 	return tc
 }
 
@@ -201,7 +279,10 @@ func (t *sessionTracker) RoutedPacketConnection(_ context.Context, conn N.Packet
 			t.remove(id)
 		},
 	}
-	t.addWithID(id, userKey, metadata, N.NetworkUDP, outTag, func() { _ = tc.Close() })
+	if !t.addIfAllowed(id, userKey, metadata, N.NetworkUDP, outTag, func() { _ = tc.Close() }) {
+		_ = tc.Close()
+		return tc
+	}
 	return tc
 }
 
@@ -259,15 +340,35 @@ func (f *trackedFlow) AttachFlow(handle tun.FlowHandle) {
 		handle.CloseFlow()
 		return
 	}
+	prevID := f.id
 	id := f.tracker.nextID.Add(1)
 	f.id = id
-	f.tracker.addWithID(id, f.userKey, f.metadata, f.metadata.Network, f.outbound, func() {
+	f.mu.Unlock()
+	if prevID != 0 {
+		f.tracker.remove(prevID)
+	}
+	if !f.tracker.addIfAllowed(id, f.userKey, f.metadata, f.metadata.Network, f.outbound, func() {
 		f.mu.Lock()
 		f.closed = true
 		f.mu.Unlock()
 		handle.CloseFlow()
-	})
+	}) {
+		f.mu.Lock()
+		if f.id == id {
+			f.id = 0
+		}
+		f.closed = true
+		f.mu.Unlock()
+		handle.CloseFlow()
+		return
+	}
+	f.mu.Lock()
+	closed := f.closed
 	f.mu.Unlock()
+	if closed {
+		f.tracker.remove(id)
+		handle.CloseFlow()
+	}
 }
 
 func (f *trackedFlow) CountForward(int) {}

@@ -39,18 +39,28 @@ type sessionTracker struct {
 	outboundExists func(tag string) bool
 
 	mu       sync.Mutex
+	cond     *sync.Cond
 	sessions map[uint64]*activeSession
 	byUser   map[string]map[uint64]*activeSession
 	retiring map[string]int
+	// draining holds outbound tags explicitly marked by the caller (via
+	// Server.SetOutboundDraining) as not accepting new connections. Unlike
+	// retiring (reference-counted, used internally by ApplyRouting's atomic
+	// remove step), draining is a long-lived, idempotent marker the caller
+	// controls directly as part of a live-reconfiguration handoff.
+	draining map[string]bool
 }
 
 func newSessionTracker(resolve func(inbound string, source netip.Addr) string) *sessionTracker {
-	return &sessionTracker{
+	t := &sessionTracker{
 		resolve:  resolve,
 		sessions: make(map[uint64]*activeSession),
 		byUser:   make(map[string]map[uint64]*activeSession),
 		retiring: make(map[string]int),
+		draining: make(map[string]bool),
 	}
+	t.cond = sync.NewCond(&t.mu)
+	return t
 }
 
 func (t *sessionTracker) userFor(metadata adapter.InboundContext) string {
@@ -111,7 +121,7 @@ func (t *sessionTracker) addIfAllowed(id uint64, userKey string, metadata adapte
 			t.mu.Unlock()
 			continue
 		}
-		if outbound != "" && t.retiring[outbound] > 0 {
+		if outbound != "" && (t.retiring[outbound] > 0 || t.draining[outbound]) {
 			t.mu.Unlock()
 			return false
 		}
@@ -145,6 +155,7 @@ func (t *sessionTracker) remove(id uint64) {
 	t.mu.Lock()
 	if s, ok := t.sessions[id]; ok {
 		t.removeLocked(id, s)
+		t.cond.Broadcast()
 	}
 	t.mu.Unlock()
 }
@@ -178,6 +189,7 @@ func (t *sessionTracker) killOutbounds(tags map[string]struct{}) int {
 		toKill = append(toKill, s)
 		t.removeLocked(id, s)
 	}
+	t.cond.Broadcast()
 	t.mu.Unlock()
 	for _, s := range toKill {
 		s.close()
@@ -198,6 +210,7 @@ func (t *sessionTracker) killInbound(tag string) int {
 		toKill = append(toKill, s)
 		t.removeLocked(id, s)
 	}
+	t.cond.Broadcast()
 	t.mu.Unlock()
 	for _, s := range toKill {
 		s.close()
@@ -213,6 +226,7 @@ func (t *sessionTracker) killAll() int {
 	}
 	clear(t.sessions)
 	clear(t.byUser)
+	t.cond.Broadcast()
 	t.mu.Unlock()
 	for _, s := range toKill {
 		s.close()
@@ -239,11 +253,83 @@ func (t *sessionTracker) killUser(userKey string) int {
 		}
 		delete(t.byUser, userKey)
 	}
+	t.cond.Broadcast()
 	t.mu.Unlock()
 	for _, s := range toKill {
 		s.close()
 	}
 	return len(toKill)
+}
+
+// setDraining marks (or unmarks) tag as an explicit, caller-controlled drain
+// target: while draining, addIfAllowed refuses every new session routed to
+// tag, but sessions already tracked for it are left untouched. Multiple calls
+// with draining=true are idempotent (unlike beginRetire's refcount), so a
+// single matching setDraining(tag, false) always lifts it.
+func (t *sessionTracker) setDraining(tag string, draining bool) {
+	t.mu.Lock()
+	if draining {
+		t.draining[tag] = true
+	} else {
+		delete(t.draining, tag)
+	}
+	t.authRev.Add(1)
+	t.mu.Unlock()
+}
+
+// countOutbound returns the number of sessions currently attributed to tag.
+// A session is tracked from the moment the router selects its outbound (the
+// ConnectionTracker hook runs before the outbound dials), so this count
+// covers both in-flight dials and fully established connections.
+func (t *sessionTracker) countOutbound(tag string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.countOutboundLocked(tag)
+}
+
+func (t *sessionTracker) countOutboundLocked(tag string) int {
+	n := 0
+	for _, s := range t.sessions {
+		if s.outbound == tag {
+			n++
+		}
+	}
+	return n
+}
+
+// waitOutboundDrained blocks until tag has zero tracked sessions (see
+// countOutbound) or ctx is done, whichever comes first. It returns true once
+// drained, false if ctx ended the wait first.
+func (t *sessionTracker) waitOutboundDrained(ctx context.Context, tag string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	done := ctx.Done()
+	if done == nil {
+		for t.countOutboundLocked(tag) > 0 {
+			t.cond.Wait()
+		}
+		return true
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-done:
+			t.mu.Lock()
+			t.cond.Broadcast()
+			t.mu.Unlock()
+		case <-stop:
+		}
+	}()
+	for {
+		if t.countOutboundLocked(tag) == 0 {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		t.cond.Wait()
+	}
 }
 
 func (t *sessionTracker) RoutedConnection(_ context.Context, conn net.Conn, metadata adapter.InboundContext, _ adapter.Rule, outbound adapter.Outbound) net.Conn {

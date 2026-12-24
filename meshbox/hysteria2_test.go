@@ -96,15 +96,17 @@ func TestHysteria2IntegrationAndKillQUICSession(t *testing.T) {
 		t.Fatalf("u2 hy2 roundtrip: %v", err)
 	}
 
-	// Remove u1 and kill its live sessions (including underlying QUIC conn).
+	// Remove u1: RemoveUser must close its live sessions automatically
+	// (including the underlying QUIC conn), within the same call, with no
+	// separate KillSessions diff by the caller (meshbox#2 item 2).
 	if err := srv.RemoveUser("hy2-in", u1Key); err != nil {
 		t.Fatal(err)
 	}
-	if killed := srv.KillSessions(u1Key); killed == 0 {
-		t.Fatalf("KillSessions(%s) = %d, want >= 1", u1Key, killed)
-	}
 	took := waitConnClosed(t, c1, 2*time.Second)
 	t.Logf("u1 live Hysteria2 stream ended in %v", took)
+	if killed := srv.KillSessions(u1Key); killed != 0 {
+		t.Fatalf("KillSessions(%s) = %d after RemoveUser already closed it, want 0", u1Key, killed)
+	}
 
 	// Opening a new stream on the same Hysteria2 client must ALSO fail because
 	// the authenticated QUIC session was closed and u1 is removed.
@@ -180,11 +182,13 @@ func TestHysteria2UDPSessionKill(t *testing.T) {
 	if len(srv.Sessions()[u1Key]) != 1 {
 		t.Fatalf("expected 1 UDP session for %s, got %+v", u1Key, srv.Sessions()[u1Key])
 	}
+	// RemoveUser must close the live UDP session automatically, with no
+	// separate KillSessions diff by the caller (meshbox#2 item 2).
 	if err := srv.RemoveUser("hy2-udp", u1Key); err != nil {
 		t.Fatal(err)
 	}
-	if killed := srv.KillSessions(u1Key); killed == 0 {
-		t.Fatalf("KillSessions(%s) = %d, want >= 1", u1Key, killed)
+	if killed := srv.KillSessions(u1Key); killed != 0 {
+		t.Fatalf("KillSessions(%s) = %d after RemoveUser already closed it, want 0", u1Key, killed)
 	}
 	_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, _, err := pc.ReadFrom(buf); err == nil {
@@ -394,13 +398,15 @@ func TestHysteria2MultiCredentialSlot(t *testing.T) {
 
 	// Remove credential A only; credential B (and its session) must keep
 	// working, and credA must stop being able to authenticate new connections.
+	// RemoveCredential must close credA's live session automatically, within
+	// the same call, with no separate KillSessions diff (meshbox#2 item 2).
 	if err := srv.RemoveCredential("hy2-multi", slotKey, ""); err != nil {
 		t.Fatalf("RemoveCredential: %v", err)
 	}
-	if killed := srv.KillSessions(slotKey); killed == 0 {
-		t.Fatalf("KillSessions(%s) = %d, want >= 1 after RemoveCredential", slotKey, killed)
-	}
 	waitConnClosed(t, cA, 2*time.Second)
+	if killed := srv.KillSessions(slotKey); killed != 0 {
+		t.Fatalf("KillSessions(%s) = %d after RemoveCredential already closed it, want 0", slotKey, killed)
+	}
 
 	if _, err := socks5Dial(socksA, echo); err == nil {
 		t.Fatal("removed credential A was able to open a new connection")
@@ -427,12 +433,13 @@ func TestHysteria2MultiCredentialSlot(t *testing.T) {
 		t.Fatal("RemoveCredential of the last credential should have failed")
 	}
 
-	// RemoveUser still removes the whole slot regardless of credential count.
+	// RemoveUser still removes the whole slot regardless of credential count,
+	// and must close credB's live session automatically too.
 	if err := srv.RemoveUser("hy2-multi", slotKey); err != nil {
 		t.Fatalf("RemoveUser: %v", err)
 	}
-	if killed := srv.KillSessions(slotBName); killed == 0 {
-		t.Fatalf("KillSessions(%s) = %d, want >= 1 after RemoveUser", slotBName, killed)
-	}
 	waitConnClosed(t, cB, 2*time.Second)
+	if killed := srv.KillSessions(slotBName); killed != 0 {
+		t.Fatalf("KillSessions(%s) = %d after RemoveUser already closed it, want 0", slotBName, killed)
+	}
 }

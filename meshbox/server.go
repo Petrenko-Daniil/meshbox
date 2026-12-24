@@ -585,6 +585,7 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 	if !found {
 		return fmt.Errorf("meshbox: inbound %q not registered", tag)
 	}
+	oldUsers := s.users[tag]
 	switch entry.typ {
 	case "vless":
 		updater, ok := in.(vlessUserUpdater)
@@ -609,6 +610,7 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 		updater.UpdateUsers(vlessUsers)
 		s.users[tag] = users
 		s.tracker.authRev.Add(1)
+		s.closeRemovedCredentialsLocked(tag, entry.typ, oldUsers, users)
 		return nil
 	case "hysteria2":
 		updater, ok := in.(hysteria2UserUpdater)
@@ -633,9 +635,56 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 		updater.UpdateUsers(hyUsers)
 		s.users[tag] = users
 		s.tracker.authRev.Add(1)
+		s.closeRemovedCredentialsLocked(tag, entry.typ, oldUsers, users)
 		return nil
 	default:
 		return fmt.Errorf("meshbox: inbound %q (%s) does not support user management", tag, entry.typ)
+	}
+}
+
+// closeRemovedCredentialsLocked closes the live sessions of every credential
+// key present in oldUsers but no longer present in newUsers, so that removing
+// a user or credential (via RemoveUser, RemoveCredential, or ReplaceUsers)
+// tears down its live sessions automatically within the same call — no
+// separate KillSessions diff by the caller, and no new goroutine: the close
+// happens synchronously before replaceUsersLocked returns. Credential keys
+// that remain allowed (even under the same slot, such as during AddCredential)
+// are left untouched, matching meshbox#2 item 2.
+func (s *Server) closeRemovedCredentialsLocked(tag, entryType string, oldUsers, newUsers []User) {
+	still := make(map[string]struct{}, len(newUsers))
+	for _, u := range newUsers {
+		for _, cred := range u.credentials() {
+			still[credentialName(u.Key, cred.ID)] = struct{}{}
+		}
+	}
+	var removed []string
+	for _, u := range oldUsers {
+		for _, cred := range u.credentials() {
+			name := credentialName(u.Key, cred.ID)
+			if _, ok := still[name]; !ok {
+				removed = append(removed, name)
+			}
+		}
+	}
+	if len(removed) == 0 {
+		return
+	}
+	for _, name := range removed {
+		s.tracker.killUser(name)
+	}
+	if entryType != "hysteria2" {
+		return
+	}
+	in, found := s.box.Inbound().Get(tag)
+	if !found {
+		return
+	}
+	h, ok := in.(hysteria2UserUpdater)
+	if !ok {
+		return
+	}
+	for _, name := range removed {
+		h.CloseUserSessions(name)
 	}
 }
 

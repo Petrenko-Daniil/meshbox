@@ -78,12 +78,40 @@ func credentialName(key, credID string) string {
 
 // RealityConfig configures server-side Reality TLS camouflage.
 type RealityConfig struct {
-	ServerName          string
+	// ServerName is the legacy single accepted SNI. When ServerNames is
+	// non-empty, ServerNames takes over and ServerName is ignored. At least
+	// one of ServerName or ServerNames must be set.
+	ServerName string
+	// ServerNames lists every SNI accepted by the REALITY inbound. When
+	// non-empty, every listed name is accepted and ServerName is ignored.
+	ServerNames         []string
 	HandshakeServer     string
 	HandshakeServerPort uint16
 	PrivateKey          string
 	ShortIDs            []string
 	MaxTimeDifference   time.Duration
+}
+
+func (r RealityConfig) effectiveServerNames() ([]string, error) {
+	if len(r.ServerNames) > 0 {
+		out := make([]string, 0, len(r.ServerNames))
+		seen := make(map[string]struct{}, len(r.ServerNames))
+		for i, name := range r.ServerNames {
+			if name == "" {
+				return nil, fmt.Errorf("meshbox: vless reality ServerNames[%d] is empty", i)
+			}
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+			out = append(out, name)
+		}
+		return out, nil
+	}
+	if r.ServerName == "" {
+		return nil, errors.New("meshbox: vless reality requires ServerName or ServerNames")
+	}
+	return []string{r.ServerName}, nil
 }
 
 // V2RayTransportSpec is an extension point for VLESS transports (such as the XHTTP
@@ -115,8 +143,9 @@ func (s VLESSRealityInbound) buildJSON(listenPort uint16) ([]byte, error) {
 	if s.Tag == "" {
 		return nil, errors.New("meshbox: vless inbound requires a tag")
 	}
-	if s.Reality.ServerName == "" {
-		return nil, errors.New("meshbox: vless reality requires ServerName")
+	serverNames, err := s.Reality.effectiveServerNames()
+	if err != nil {
+		return nil, err
 	}
 	if s.Reality.HandshakeServer == "" {
 		return nil, errors.New("meshbox: vless reality requires HandshakeServer")
@@ -167,6 +196,9 @@ func (s VLESSRealityInbound) buildJSON(listenPort uint16) ([]byte, error) {
 		"private_key": s.Reality.PrivateKey,
 		"short_id":    shortIDs,
 	}
+	if len(s.Reality.ServerNames) > 0 {
+		reality["server_names"] = serverNames
+	}
 	if s.Reality.MaxTimeDifference > 0 {
 		reality["max_time_difference"] = s.Reality.MaxTimeDifference.String()
 	}
@@ -178,7 +210,7 @@ func (s VLESSRealityInbound) buildJSON(listenPort uint16) ([]byte, error) {
 		"users":       users,
 		"tls": map[string]any{
 			"enabled":     true,
-			"server_name": s.Reality.ServerName,
+			"server_name": serverNames[0],
 			"reality":     reality,
 		},
 	}

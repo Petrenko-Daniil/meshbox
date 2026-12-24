@@ -313,3 +313,135 @@ func TestVisionVLESSRealityIntegration(t *testing.T) {
 		}
 	}
 }
+
+func TestVLESSRealityMultipleServerNames(t *testing.T) {
+	const (
+		sni1   = "alpha.reality.test"
+		sni2   = "beta.reality.test"
+		sniBad = "gamma.reality.test"
+		uKey   = "uid_sni:d1"
+		uUUID  = "4d5e6f70-1234-4567-89ab-cdef01234567"
+	)
+
+	hsHost, hsPort := startRealityCamouflage(t, sni1, sni2, sniBad)
+	priv, pub := generateRealityKeys(t)
+	echo := startEchoTCP(t)
+
+	srv, err := meshbox.NewServer(meshbox.ServerConfig{LogLevel: "error"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Validation: neither ServerName nor ServerNames set must fail.
+	if err := srv.UpsertInbound(meshbox.VLESSRealityInbound{
+		Tag:        "vless-missing-sni",
+		ListenAddr: "127.0.0.1",
+		Users:      []meshbox.User{{Key: uKey, UUID: uUUID}},
+		Reality: meshbox.RealityConfig{
+			HandshakeServer:     hsHost,
+			HandshakeServerPort: hsPort,
+			PrivateKey:          priv,
+			ShortIDs:            []string{""},
+		},
+	}); err == nil {
+		t.Fatal("expected error when neither ServerName nor ServerNames is set")
+	}
+
+	// Validation: empty entry inside ServerNames must fail.
+	if err := srv.UpsertInbound(meshbox.VLESSRealityInbound{
+		Tag:        "vless-empty-sni-entry",
+		ListenAddr: "127.0.0.1",
+		Users:      []meshbox.User{{Key: uKey, UUID: uUUID}},
+		Reality: meshbox.RealityConfig{
+			ServerNames:         []string{sni1, ""},
+			HandshakeServer:     hsHost,
+			HandshakeServerPort: hsPort,
+			PrivateKey:          priv,
+			ShortIDs:            []string{""},
+		},
+	}); err == nil {
+		t.Fatal("expected error when ServerNames contains an empty entry")
+	}
+
+	// Multiple ServerNames (with duplicates deduplicated) and ServerName unset.
+	if err := srv.UpsertInbound(meshbox.VLESSRealityInbound{
+		Tag:        "vless-multi-sni",
+		ListenAddr: "127.0.0.1",
+		Users:      []meshbox.User{{Key: uKey, UUID: uUUID}},
+		Reality: meshbox.RealityConfig{
+			ServerNames:         []string{sni1, sni2, sni1},
+			HandshakeServer:     hsHost,
+			HandshakeServerPort: hsPort,
+			PrivateKey:          priv,
+			ShortIDs:            []string{""},
+		},
+	}); err != nil {
+		t.Fatalf("UpsertInbound with multiple ServerNames: %v", err)
+	}
+	port, err := srv.InboundPort("vless-multi-sni")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, sni := range []string{sni1, sni2} {
+		t.Run("accept_"+sni, func(t *testing.T) {
+			_, socks := startClientBox(t, vlessClientOutbound(port, uUUID, "", sni, pub))
+			c, err := socks5Dial(socks, echo)
+			if err != nil {
+				t.Fatalf("dial with accepted SNI %q: %v", sni, err)
+			}
+			defer func() { _ = c.Close() }()
+			if err := echoRoundTrip(c); err != nil {
+				t.Fatalf("echo with accepted SNI %q: %v", sni, err)
+			}
+		})
+	}
+
+	t.Run("reject_"+sniBad, func(t *testing.T) {
+		_, socks := startClientBox(t, vlessClientOutbound(port, uUUID, "", sniBad, pub))
+		c, err := socks5Dial(socks, echo)
+		if err == nil {
+			err = echoRoundTrip(c)
+			_ = c.Close()
+		}
+		if err == nil {
+			t.Fatalf("expected handshake with unlisted SNI %q to be rejected", sniBad)
+		}
+	})
+
+	// Backward compatibility: legacy single ServerName still works and rejects other names.
+	t.Run("legacy_single_ServerName", func(t *testing.T) {
+		if err := srv.UpsertInbound(vlessRealitySpec("vless-single-sni", hsHost, hsPort, sni1, priv, []meshbox.User{
+			{Key: uKey, UUID: uUUID},
+		})); err != nil {
+			t.Fatalf("UpsertInbound with legacy ServerName: %v", err)
+		}
+		singlePort, err := srv.InboundPort("vless-single-sni")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, okSocks := startClientBox(t, vlessClientOutbound(singlePort, uUUID, "", sni1, pub))
+		c, err := socks5Dial(okSocks, echo)
+		if err != nil {
+			t.Fatalf("dial with legacy ServerName %q: %v", sni1, err)
+		}
+		defer func() { _ = c.Close() }()
+		if err := echoRoundTrip(c); err != nil {
+			t.Fatalf("echo with legacy ServerName %q: %v", sni1, err)
+		}
+
+		_, badSocks := startClientBox(t, vlessClientOutbound(singlePort, uUUID, "", sni2, pub))
+		badConn, err := socks5Dial(badSocks, echo)
+		if err == nil {
+			err = echoRoundTrip(badConn)
+			_ = badConn.Close()
+		}
+		if err == nil {
+			t.Fatalf("expected legacy single-ServerName inbound to reject %q", sni2)
+		}
+	})
+}

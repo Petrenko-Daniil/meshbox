@@ -17,12 +17,13 @@ import (
 // SessionInfo describes one currently active routed session for a user key.
 // Client IP addresses are never stored.
 type SessionInfo struct {
-	ID          uint64
-	UserKey     string
-	Inbound     string
-	InboundType string
-	Network     string
-	OpenedAt    time.Time
+	ID           uint64
+	UserKey      string
+	Inbound      string
+	InboundType  string
+	Network      string
+	RemoteFamily string
+	OpenedAt     time.Time
 }
 
 type activeSession struct {
@@ -99,12 +100,13 @@ func (t *sessionTracker) addIfAllowed(id uint64, userKey string, metadata adapte
 	s := &activeSession{
 		outbound: outbound,
 		info: SessionInfo{
-			ID:          id,
-			UserKey:     userKey,
-			Inbound:     metadata.Inbound,
-			InboundType: metadata.InboundType,
-			Network:     network,
-			OpenedAt:    time.Now(),
+			ID:           id,
+			UserKey:      userKey,
+			Inbound:      metadata.Inbound,
+			InboundType:  metadata.InboundType,
+			Network:      network,
+			RemoteFamily: remoteFamily(metadata.Source.Addr),
+			OpenedAt:     time.Now(),
 		},
 		close: closeFn,
 	}
@@ -136,6 +138,20 @@ func (t *sessionTracker) addIfAllowed(id uint64, userKey string, metadata adapte
 		}
 		t.mu.Unlock()
 		return true
+	}
+}
+
+// remoteFamily reports addr's family only (never the address itself),
+// matching meshbox#2 item 6: callers get IPv4/IPv6 attribution without any
+// path leaking or storing the raw client IP.
+func remoteFamily(addr netip.Addr) string {
+	switch {
+	case addr.Is4() || addr.Is4In6():
+		return "ipv4"
+	case addr.Is6():
+		return "ipv6"
+	default:
+		return ""
 	}
 }
 

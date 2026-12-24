@@ -1,0 +1,404 @@
+--- /dev/null
++++ b/route/local_handlers.go
+@@ -0,0 +1,142 @@
++package route
++
++import (
++	"context"
++	"net"
++	"sync"
++	"sync/atomic"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/interrupt"
++	E "github.com/sagernet/sing/common/exceptions"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// LocalHandler intercepts connections or packet connections inside Router and
++// serves them in-process without dialing an outbound or binding a host socket.
++// Handlers are evaluated in registration order before route rules; the first
++// matching entry handles the flow.
++type LocalHandler struct {
++	Name   string
++	Match  func(metadata adapter.InboundContext) bool
++	Conn   func(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc)
++	Packet func(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc)
++}
++
++type localHandlerEntry struct {
++	id      uint64
++	handler LocalHandler
++}
++
++type localHandlerTable struct {
++	entries []localHandlerEntry
++}
++
++var nextLocalHandlerID atomic.Uint64
++
++// RegisterLocalHandler installs handler in r and returns an idempotent
++// unregister function. Safe to call concurrently with active traffic.
++func (r *Router) RegisterLocalHandler(handler LocalHandler) func() {
++	id := nextLocalHandlerID.Add(1)
++	r.localHandlersMu.Lock()
++	var prev []localHandlerEntry
++	if old := r.localHandlers.Load(); old != nil {
++		prev = old.entries
++	}
++	next := make([]localHandlerEntry, len(prev)+1)
++	copy(next, prev)
++	next[len(prev)] = localHandlerEntry{id: id, handler: handler}
++	r.localHandlers.Store(&localHandlerTable{entries: next})
++	r.localHandlersMu.Unlock()
++
++	var once sync.Once
++	return func() {
++		once.Do(func() {
++			r.localHandlersMu.Lock()
++			defer r.localHandlersMu.Unlock()
++			old := r.localHandlers.Load()
++			if old == nil || len(old.entries) == 0 {
++				return
++			}
++			next := make([]localHandlerEntry, 0, len(old.entries)-1)
++			removed := false
++			for _, entry := range old.entries {
++				if entry.id == id {
++					removed = true
++					continue
++				}
++				next = append(next, entry)
++			}
++			if !removed {
++				return
++			}
++			if len(next) == 0 {
++				r.localHandlers.Store(nil)
++			} else {
++				r.localHandlers.Store(&localHandlerTable{entries: next})
++			}
++		})
++	}
++}
++
++func (r *Router) matchLocalHandler(metadata *adapter.InboundContext, isPacket bool) *LocalHandler {
++	table := r.localHandlers.Load()
++	if table == nil || len(table.entries) == 0 {
++		return nil
++	}
++	if metadata.IPVersion == 0 {
++		if metadata.Destination.IsIPv4() {
++			metadata.IPVersion = 4
++		} else if metadata.Destination.IsIPv6() {
++			metadata.IPVersion = 6
++		}
++	}
++	for i := range table.entries {
++		h := &table.entries[i].handler
++		if isPacket {
++			if h.Packet == nil {
++				continue
++			}
++		} else {
++			if h.Conn == nil {
++				continue
++			}
++		}
++		if h.Match != nil && h.Match(*metadata) {
++			return h
++		}
++	}
++	return nil
++}
++
++func (r *Router) dispatchLocalConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc, h *LocalHandler) error {
++	if h.Name != "" {
++		metadata.RouteOutbound = h.Name
++	}
++	for _, tracker := range r.trackers {
++		conn = tracker.RoutedConnection(ctx, conn, metadata, nil, nil)
++	}
++	err := N.ReportConnHandshakeSuccess(conn, conn)
++	if err != nil {
++		return E.Cause(err, "report handshake success")
++	}
++	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
++	h.Conn(ctx, conn, metadata, onClose)
++	return nil
++}
++
++func (r *Router) dispatchLocalPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc, h *LocalHandler) error {
++	if h.Name != "" {
++		metadata.RouteOutbound = h.Name
++	}
++	for _, tracker := range r.trackers {
++		conn = tracker.RoutedPacketConnection(ctx, conn, metadata, nil, nil)
++	}
++	err := N.ReportPacketConnHandshakeSuccess(conn, nil)
++	if err != nil {
++		return E.Cause(err, "report handshake success")
++	}
++	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
++	h.Packet(ctx, conn, metadata, onClose)
++	return nil
++}
+--- /dev/null
++++ b/route/local_handlers_test.go
+@@ -0,0 +1,212 @@
++package route
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++type stubLocalOutboundManager struct{ adapter.OutboundManager }
++
++func (stubLocalOutboundManager) Default() adapter.Outbound { return stubLocalOutbound{} }
++
++type stubLocalOutbound struct{ adapter.Outbound }
++
++func (stubLocalOutbound) Tag() string       { return "default" }
++func (stubLocalOutbound) Type() string      { return "direct" }
++func (stubLocalOutbound) Network() []string { return []string{N.NetworkTCP, N.NetworkUDP} }
++
++func TestLocalHandlerOrderingAndUnregister(t *testing.T) {
++	r := newTestRouterForLiveRules()
++	r.table.Store(newRuleTable(nil))
++
++	var firstCalls, secondCalls atomic.Int32
++	unregFirst := r.RegisterLocalHandler(LocalHandler{
++		Name: "first",
++		Match: func(md adapter.InboundContext) bool {
++			return md.Destination.Port == 18490 && md.IPVersion == 4
++		},
++		Conn: func(_ context.Context, conn net.Conn, md adapter.InboundContext, onClose N.CloseHandlerFunc) {
++			firstCalls.Add(1)
++			if md.RouteOutbound != "first" {
++				t.Errorf("RouteOutbound = %q, want %q", md.RouteOutbound, "first")
++			}
++			_ = conn.Close()
++			if onClose != nil {
++				onClose(nil)
++			}
++		},
++	})
++	unregSecond := r.RegisterLocalHandler(LocalHandler{
++		Name: "second",
++		Match: func(md adapter.InboundContext) bool {
++			return md.Destination.Port == 18490
++		},
++		Conn: func(_ context.Context, conn net.Conn, md adapter.InboundContext, onClose N.CloseHandlerFunc) {
++			secondCalls.Add(1)
++			if md.RouteOutbound != "second" {
++				t.Errorf("RouteOutbound = %q, want %q", md.RouteOutbound, "second")
++			}
++			_ = conn.Close()
++			if onClose != nil {
++				onClose(nil)
++			}
++		},
++	})
++
++	md := adapter.InboundContext{
++		Destination: M.SocksaddrFrom(netip.MustParseAddr("192.0.2.1"), 18490),
++	}
++
++	// First registered handler wins.
++	c1, c2 := net.Pipe()
++	r.RouteConnectionEx(context.Background(), c1, md, nil)
++	_ = c2.Close()
++	if firstCalls.Load() != 1 || secondCalls.Load() != 0 {
++		t.Fatalf("calls = (%d, %d), want (1, 0)", firstCalls.Load(), secondCalls.Load())
++	}
++
++	// PreMatch returns PreMatchContinue so flow fast-path falls back to the stack.
++	pm := r.PreMatch(adapter.InboundContext{
++		Network:     N.NetworkTCP,
++		Destination: md.Destination,
++	}, nil)
++	if pm.Action != adapter.PreMatchContinue {
++		t.Fatalf("PreMatch action = %v, want PreMatchContinue", pm.Action)
++	}
++
++	// Unregistering the first handler exposes the second (and is idempotent).
++	unregFirst()
++	unregFirst()
++	c3, c4 := net.Pipe()
++	r.RouteConnectionEx(context.Background(), c3, md, nil)
++	_ = c4.Close()
++	if firstCalls.Load() != 1 || secondCalls.Load() != 1 {
++		t.Fatalf("calls after unregFirst = (%d, %d), want (1, 1)", firstCalls.Load(), secondCalls.Load())
++	}
++
++	// Unregistering the last handler restores the empty table.
++	unregSecond()
++	if r.localHandlers.Load() != nil {
++		t.Fatal("expected localHandlers table to be nil after removing all handlers")
++	}
++}
++
++func TestLocalHandlerTCPAndUDPFilter(t *testing.T) {
++	r := newTestRouterForLiveRules()
++	r.table.Store(newRuleTable(nil))
++	r.outbound = stubLocalOutboundManager{}
++	var udpCalls atomic.Int32
++	unregTCP := r.RegisterLocalHandler(LocalHandler{
++		Name: "tcp-only",
++		Match: func(md adapter.InboundContext) bool {
++			return md.Destination.Port == 19000
++		},
++		Conn: func(_ context.Context, conn net.Conn, _ adapter.InboundContext, onClose N.CloseHandlerFunc) {
++			_ = conn.Close()
++			if onClose != nil {
++				onClose(nil)
++			}
++		},
++	})
++	defer unregTCP()
++
++	md := adapter.InboundContext{
++		Network:     N.NetworkUDP,
++		Destination: M.SocksaddrFrom(netip.MustParseAddr("192.0.2.2"), 19000),
++	}
++	if r.matchLocalHandler(&md, true) != nil {
++		t.Fatal("TCP-only handler matched UDP flow")
++	}
++	// ICMP must not be short-circuited by a TCP-only handler even with matching
++	// address/port; it must still reach the route rule table.
++	r.table.Store(newRuleTable([]adapter.Rule{&blockingRule{}}))
++	icmpMD := adapter.InboundContext{
++		Network:     N.NetworkICMP,
++		Destination: M.SocksaddrFrom(netip.MustParseAddr("192.0.2.2"), 19000),
++	}
++	if pm := r.PreMatch(icmpMD, nil); pm.Action != adapter.PreMatchDrop {
++		t.Fatalf("PreMatch action for ICMP = %v, want PreMatchDrop from rule table", pm.Action)
++	}
++	r.table.Store(newRuleTable(nil))
++
++	unregUDP := r.RegisterLocalHandler(LocalHandler{
++		Name: "udp-only",
++		Match: func(md adapter.InboundContext) bool {
++			return md.Destination.Port == 19000
++		},
++		Packet: func(_ context.Context, _ N.PacketConn, _ adapter.InboundContext, onClose N.CloseHandlerFunc) {
++			udpCalls.Add(1)
++			if onClose != nil {
++				onClose(nil)
++			}
++		},
++	})
++	defer unregUDP()
++
++	r.RoutePacketConnectionEx(context.Background(), nil, md, nil)
++	if udpCalls.Load() != 1 {
++		t.Fatalf("udpCalls = %d, want 1", udpCalls.Load())
++	}
++}
++
++func TestLocalHandlerConcurrentRace(t *testing.T) {
++	r := newTestRouterForLiveRules()
++	var writersWG, readersWG sync.WaitGroup
++	stop := make(chan struct{})
++
++	for range 4 {
++		writersWG.Add(1)
++		go func() {
++			defer writersWG.Done()
++			for {
++				select {
++				case <-stop:
++					return
++				default:
++					unreg := r.RegisterLocalHandler(LocalHandler{
++						Name: "race",
++						Match: func(md adapter.InboundContext) bool {
++							return md.Destination.Port == 20000
++						},
++						Conn: func(_ context.Context, conn net.Conn, _ adapter.InboundContext, onClose N.CloseHandlerFunc) {
++							_ = conn.Close()
++							if onClose != nil {
++								onClose(nil)
++							}
++						},
++					})
++					unreg()
++				}
++			}
++		}()
++	}
++
++	for range 4 {
++		readersWG.Add(1)
++		go func() {
++			defer readersWG.Done()
++			md := adapter.InboundContext{
++				Destination: M.SocksaddrFrom(netip.MustParseAddr("192.0.2.3"), 20000),
++			}
++			for range 200 {
++				if h := r.matchLocalHandler(&md, false); h != nil {
++					c1, c2 := net.Pipe()
++					_ = r.dispatchLocalConnection(context.Background(), c1, md, nil, h)
++					_ = c2.Close()
++				}
++			}
++		}()
++	}
++
++	readersWG.Wait()
++	close(stop)
++	writersWG.Wait()
++}
+--- a/route/route.go
++++ b/route/route.go
+@@ -122,6 +122,9 @@
+ 	if deadline.NeedAdditionalReadDeadline(conn) {
+ 		conn = deadline.NewConn(conn)
+ 	}
++	if h := r.matchLocalHandler(&metadata, false); h != nil {
++		return r.dispatchLocalConnection(ctx, conn, metadata, onClose, h)
++	}
+ 	rules := r.acquireRules()
+ 	released := false
+ 	releaseRules := func() {
+@@ -305,6 +308,9 @@
+ 		r.searchProcessInfo(ctx, &metadata)
+ 		return r.hijackDNSPacket(ctx, conn, nil, metadata, onClose)
+ 	}
++	if h := r.matchLocalHandler(&metadata, true); h != nil {
++		return r.dispatchLocalPacketConnection(ctx, conn, metadata, onClose, h)
++	}
+ 	rules := r.acquireRules()
+ 	released := false
+ 	releaseRules := func() {
+@@ -406,6 +412,10 @@
+ 	ctx := log.ContextWithNewID(r.ctx)
+ 	metadata.PreMatch = true
+ 	continueResult := adapter.PreMatchResult{Action: adapter.PreMatchContinue}
++	if (metadata.Network == N.NetworkTCP || metadata.Network == N.NetworkUDP) &&
++		r.matchLocalHandler(&metadata, metadata.Network == N.NetworkUDP) != nil {
++		return continueResult
++	}
+ 	packetDestination := metadata.Destination
+ 	err := r.prepareMatchMetadata(ctx, &metadata)
+ 	if err != nil {
+--- a/route/router.go
++++ b/route/router.go
+@@ -45,6 +45,8 @@
+ 	httpClientManager            adapter.HTTPClientManager
+ 	table                        atomic.Pointer[ruleTable] // lx: live route rules, see route/rules_live.go
+ 	ruleSwapMu                   sync.Mutex
++	localHandlers                atomic.Pointer[localHandlerTable] // meshvpn: in-process local route handlers
++	localHandlersMu              sync.Mutex
+ 	needFindProcess              bool
+ 	ruleSetNeedFindProcess       atomic.Bool
+ 	ruleSetNeedFindProcessAccess sync.Mutex

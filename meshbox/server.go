@@ -1,6 +1,7 @@
 package meshbox
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -1047,6 +1049,78 @@ func (s *Server) ApplyRouting(u RoutingUpdate) error {
 		pending = next
 	}
 	return nil
+}
+
+// SetOutboundDraining marks tag as draining (true) or lifts a previous mark
+// (false), without affecting the outbound's lifecycle or its rules. While
+// draining, new connections and sessions are never routed to tag: the router
+// still resolves the tag (so a rule may keep naming it during the handoff),
+// but every attempt is refused at session-admission time, same as a retiring
+// outbound mid-ApplyRouting. Sessions already attributed to tag keep running
+// until they finish on their own or CloseOutboundSessions closes them.
+//
+// This is the client-side half of the seat-handoff protocol from meshbox#3:
+// mark draining, wait for WaitOutboundDrained (or CloseOutboundSessions once
+// the bounded wait runs out), then ApplyRouting with tag in Remove.
+func (s *Server) SetOutboundDraining(tag string, draining bool) error {
+	if tag == "" {
+		return errors.New("meshbox: outbound tag is required")
+	}
+	s.mu.Lock()
+	closed := s.closed
+	_, exists := s.box.Outbound().Outbound(tag)
+	s.mu.Unlock()
+	if closed {
+		return errors.New("meshbox: server is closed")
+	}
+	if !exists {
+		return fmt.Errorf("meshbox: unknown outbound %q", tag)
+	}
+	s.tracker.setDraining(tag, draining)
+	return nil
+}
+
+// OutboundSessionCount returns the number of sessions currently attributed to
+// tag: both fully established connections and in-flight dials, since a
+// session is tracked from the moment the router selects its outbound (before
+// the outbound dials out). It is the non-blocking counterpart of
+// WaitOutboundDrained; zero means drain is confirmed right now.
+func (s *Server) OutboundSessionCount(tag string) int {
+	return s.tracker.countOutbound(tag)
+}
+
+// CloseOutboundSessions force-closes every session currently attributed to
+// tag and returns how many were closed, regardless of any draining mark. Use
+// it to satisfy the "existing ones ... closed on request" clause of meshbox#3
+// once a bounded WaitOutboundDrained has run out.
+func (s *Server) CloseOutboundSessions(tag string) int {
+	if tag == "" {
+		return 0
+	}
+	return s.tracker.killOutbounds(map[string]struct{}{tag: {}})
+}
+
+// WaitOutboundDrained blocks until tag has zero live sessions and no pending
+// dials (see OutboundSessionCount), or until ctx is done, whichever comes
+// first. When timeout > 0 it additionally bounds the wait on top of ctx. It
+// returns (true, nil) once drained, (false, nil) if the bound was hit first,
+// and a non-nil error if tag is not a currently known outbound.
+func (s *Server) WaitOutboundDrained(ctx context.Context, tag string, timeout time.Duration) (bool, error) {
+	if tag == "" {
+		return false, errors.New("meshbox: outbound tag is required")
+	}
+	s.mu.Lock()
+	_, exists := s.box.Outbound().Outbound(tag)
+	s.mu.Unlock()
+	if !exists {
+		return false, fmt.Errorf("meshbox: unknown outbound %q", tag)
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return s.tracker.waitOutboundDrained(ctx, tag), nil
 }
 
 func checkRemovedOutboundsReferenced(router any, rules []option.Rule, removed map[string]struct{}) error {

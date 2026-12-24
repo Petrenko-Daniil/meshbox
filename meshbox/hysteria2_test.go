@@ -291,3 +291,148 @@ func TestHysteria2ConcurrentUsersRace(t *testing.T) {
 	stop.Store(true)
 	wg.Wait()
 }
+
+// TestHysteria2MultiCredentialSlot covers meshbox issue #2 item 1: a single
+// user slot (one Key, such as "uid_N:d") carrying two live credentials at
+// once, as meshd needs during a credential rotation grace window. It checks:
+//   - adding a second credential to an existing slot does not disrupt the
+//     first credential's live session;
+//   - sessions/stats stay keyed per credential, not collapsed across the slot;
+//   - removing one credential keeps the other credential's session alive and
+//     able to open new connections, while the removed credential cannot;
+//   - the legacy single-credential path (no Credentials set) is unaffected.
+func TestHysteria2MultiCredentialSlot(t *testing.T) {
+	const sni = "hy2multi.test"
+	certPEM, keyPEM := generateSelfSignedCertPEM(t, sni)
+	echo := startEchoTCP(t)
+
+	srv, err := meshbox.NewServer(meshbox.ServerConfig{LogLevel: "error"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	const slotKey = "uid_1:d"
+	const passA = "secret-cred-a"
+	const passB = "secret-cred-b"
+	const credBID = "credhashB"
+	slotBName := slotKey + "#" + credBID
+
+	// Start with the legacy single-credential slot (no Credentials set): the
+	// old path meshd callers that never touch this feature still get.
+	if err := srv.UpsertInbound(meshbox.Hysteria2Inbound{
+		Tag:        "hy2-multi",
+		ListenAddr: "127.0.0.1",
+		Users:      []meshbox.User{{Key: slotKey, Password: passA}},
+		TLS: meshbox.TLSServerConfig{
+			ServerName:  sni,
+			Certificate: []string{certPEM},
+			Key:         []string{keyPEM},
+		},
+		IgnoreClientBandwidth: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	port, err := srv.InboundPort("hy2-multi")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, socksA := startClientBox(t, hysteria2ClientOutbound(port, passA, sni))
+	cA, err := socks5Dial(socksA, echo)
+	if err != nil {
+		t.Fatalf("credA connect: %v", err)
+	}
+	defer func() { _ = cA.Close() }()
+	if err := echoRoundTrip(cA); err != nil {
+		t.Fatalf("credA roundtrip: %v", err)
+	}
+	if got := srv.Sessions()[slotKey]; len(got) != 1 {
+		t.Fatalf("Sessions()[%s] = %+v, want 1 (legacy single-credential path)", slotKey, got)
+	}
+
+	// Add a second, independently keyed credential to the same slot, as a
+	// rotation grace window would. The first credential's live session must
+	// survive untouched.
+	if err := srv.AddCredential("hy2-multi", slotKey, meshbox.Credential{ID: credBID, Password: passB}); err != nil {
+		t.Fatalf("AddCredential: %v", err)
+	}
+	if err := echoRoundTrip(cA); err != nil {
+		t.Fatalf("credA session disrupted by AddCredential: %v", err)
+	}
+
+	users, err := srv.Users("hy2-multi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(users) != 1 || users[0].Key != slotKey || len(users[0].Credentials) != 2 {
+		t.Fatalf("Users() = %+v, want one slot %q with 2 credentials", users, slotKey)
+	}
+
+	// New connections using the second credential must authenticate, and get
+	// their own session keyed by "Key#ID", separate from the first.
+	_, socksB := startClientBox(t, hysteria2ClientOutbound(port, passB, sni))
+	cB, err := socks5Dial(socksB, echo)
+	if err != nil {
+		t.Fatalf("credB connect: %v", err)
+	}
+	defer func() { _ = cB.Close() }()
+	if err := echoRoundTrip(cB); err != nil {
+		t.Fatalf("credB roundtrip: %v", err)
+	}
+
+	sessions := srv.Sessions()
+	if len(sessions[slotKey]) != 1 {
+		t.Fatalf("Sessions()[%s] = %+v, want 1 (credA session kept separate)", slotKey, sessions[slotKey])
+	}
+	if len(sessions[slotBName]) != 1 {
+		t.Fatalf("Sessions()[%s] = %+v, want 1 (credB session tracked under its own key)", slotBName, sessions[slotBName])
+	}
+
+	// Remove credential A only; credential B (and its session) must keep
+	// working, and credA must stop being able to authenticate new connections.
+	if err := srv.RemoveCredential("hy2-multi", slotKey, ""); err != nil {
+		t.Fatalf("RemoveCredential: %v", err)
+	}
+	if killed := srv.KillSessions(slotKey); killed == 0 {
+		t.Fatalf("KillSessions(%s) = %d, want >= 1 after RemoveCredential", slotKey, killed)
+	}
+	waitConnClosed(t, cA, 2*time.Second)
+
+	if _, err := socks5Dial(socksA, echo); err == nil {
+		t.Fatal("removed credential A was able to open a new connection")
+	}
+
+	if err := echoRoundTrip(cB); err != nil {
+		t.Fatalf("credB session broken by removing credA: %v", err)
+	}
+	if got := srv.Sessions()[slotBName]; len(got) != 1 {
+		t.Fatalf("Sessions()[%s] = %+v, want credB session still tracked after RemoveCredential", slotBName, got)
+	}
+
+	users, err = srv.Users("hy2-multi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(users) != 1 || len(users[0].Credentials) != 1 || users[0].Credentials[0].ID != credBID {
+		t.Fatalf("Users() after RemoveCredential = %+v, want only credB left", users)
+	}
+
+	// Removing the last remaining credential of a slot must fail; RemoveUser
+	// is the way to delete the whole slot.
+	if err := srv.RemoveCredential("hy2-multi", slotKey, credBID); err == nil {
+		t.Fatal("RemoveCredential of the last credential should have failed")
+	}
+
+	// RemoveUser still removes the whole slot regardless of credential count.
+	if err := srv.RemoveUser("hy2-multi", slotKey); err != nil {
+		t.Fatalf("RemoveUser: %v", err)
+	}
+	if killed := srv.KillSessions(slotBName); killed == 0 {
+		t.Fatalf("KillSessions(%s) = %d, want >= 1 after RemoveUser", slotBName, killed)
+	}
+	waitConnClosed(t, cB, 2*time.Second)
+}

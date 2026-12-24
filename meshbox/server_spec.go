@@ -21,13 +21,59 @@ type InboundSpec interface {
 	buildJSON(listenPort uint16) ([]byte, error)
 }
 
-// User represents one authenticated user/device credential slot keyed by Key
-// (for example "uid_N:d").
+// User represents one authenticated user/device slot keyed by Key (for
+// example "uid_N:d"). A slot normally authenticates with the single
+// credential given directly by UUID/Flow/Password. During a credential
+// rotation grace window a slot may need more than one live credential at
+// once (for example while an old and a new key both remain valid); list
+// those in Credentials instead, which then takes over from UUID/Flow/Password
+// for that slot. Each credential gets its own underlying inbound user, so
+// sessions and stats are tracked per credential, never collapsed across the
+// slot (see Server.AddCredential, Server.RemoveCredential).
 type User struct {
 	Key      string
 	UUID     string
 	Flow     string
 	Password string
+
+	// Credentials, when non-empty, lists every credential for this slot and
+	// UUID/Flow/Password above are ignored. Each entry must have a unique ID
+	// when there is more than one (an empty ID is only valid alone).
+	Credentials []Credential
+}
+
+// Credential is one authentication secret within a User slot. ID
+// distinguishes credentials sharing the same slot Key (for example a short
+// hash of the credential); it is also the suffix used to key that
+// credential's own sessions and stats (Key if ID == "", otherwise
+// "Key#ID" — see Server.Sessions, Server.KillSessions).
+type Credential struct {
+	ID       string
+	UUID     string
+	Flow     string
+	Password string
+}
+
+// credentials returns every credential carried by u, including the legacy
+// single credential encoded directly on UUID/Flow/Password when
+// u.Credentials is empty. This keeps the single-credential path unchanged
+// for callers that never set Credentials.
+func (u User) credentials() []Credential {
+	if len(u.Credentials) > 0 {
+		return u.Credentials
+	}
+	return []Credential{{UUID: u.UUID, Flow: u.Flow, Password: u.Password}}
+}
+
+// credentialName returns the underlying inbound user name (and therefore the
+// session/stats key) for one credential of slot key. A single-credential slot
+// (credID == "") keeps using the slot key verbatim, so it matches the
+// pre-existing wire format exactly.
+func credentialName(key, credID string) string {
+	if credID == "" {
+		return key
+	}
+	return key + "#" + credID
 }
 
 // RealityConfig configures server-side Reality TLS camouflage.
@@ -96,18 +142,21 @@ func (s VLESSRealityInbound) buildJSON(listenPort uint16) ([]byte, error) {
 		if u.Key == "" {
 			return nil, errors.New("meshbox: vless user requires Key")
 		}
-		if u.UUID == "" {
-			return nil, fmt.Errorf("meshbox: vless user %q requires UUID", u.Key)
+		for _, cred := range u.credentials() {
+			if cred.UUID == "" {
+				return nil, fmt.Errorf("meshbox: vless user %q requires UUID", u.Key)
+			}
+			name := credentialName(u.Key, cred.ID)
+			if _, dup := seen[name]; dup {
+				return nil, fmt.Errorf("meshbox: duplicate user key %q", name)
+			}
+			seen[name] = struct{}{}
+			entry := map[string]any{"name": name, "uuid": cred.UUID}
+			if cred.Flow != "" {
+				entry["flow"] = cred.Flow
+			}
+			users = append(users, entry)
 		}
-		if _, dup := seen[u.Key]; dup {
-			return nil, fmt.Errorf("meshbox: duplicate user key %q", u.Key)
-		}
-		seen[u.Key] = struct{}{}
-		entry := map[string]any{"name": u.Key, "uuid": u.UUID}
-		if u.Flow != "" {
-			entry["flow"] = u.Flow
-		}
-		users = append(users, entry)
 	}
 	reality := map[string]any{
 		"enabled": true,
@@ -185,14 +234,17 @@ func (s Hysteria2Inbound) buildJSON(listenPort uint16) ([]byte, error) {
 		if u.Key == "" {
 			return nil, errors.New("meshbox: hysteria2 user requires Key")
 		}
-		if u.Password == "" {
-			return nil, fmt.Errorf("meshbox: hysteria2 user %q requires Password", u.Key)
+		for _, cred := range u.credentials() {
+			if cred.Password == "" {
+				return nil, fmt.Errorf("meshbox: hysteria2 user %q requires Password", u.Key)
+			}
+			name := credentialName(u.Key, cred.ID)
+			if _, dup := seen[name]; dup {
+				return nil, fmt.Errorf("meshbox: duplicate user key %q", name)
+			}
+			seen[name] = struct{}{}
+			users = append(users, map[string]any{"name": name, "password": cred.Password})
 		}
-		if _, dup := seen[u.Key]; dup {
-			return nil, fmt.Errorf("meshbox: duplicate user key %q", u.Key)
-		}
-		seen[u.Key] = struct{}{}
-		users = append(users, map[string]any{"name": u.Key, "password": u.Password})
 	}
 	tlsCfg := map[string]any{"enabled": true}
 	if s.TLS.ServerName != "" {

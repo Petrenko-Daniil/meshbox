@@ -287,16 +287,17 @@ func TestVisionVLESSRealityIntegration(t *testing.T) {
 		t.Fatalf("u2 roundtrip: %v", err)
 	}
 
-	// Remove u1 and kill its live sessions: c1 must die <= 2s, c2 must survive.
+	// Remove u1: RemoveUser must close its live session automatically within
+	// the same call (meshbox#2 item 2) -- no separate KillSessions diff by the
+	// caller. c1 must die <= 2s, c2 must survive.
 	if err := srv.RemoveUser("vless-vision", u1Key); err != nil {
 		t.Fatal(err)
 	}
-	killed := srv.KillSessions(u1Key)
-	if killed != 1 {
-		t.Fatalf("KillSessions(%s) = %d, want 1", u1Key, killed)
-	}
 	took := waitConnClosed(t, c1, 2*time.Second)
 	t.Logf("u1 live VLESS+Reality+Vision session ended in %v", took)
+	if killed := srv.KillSessions(u1Key); killed != 0 {
+		t.Fatalf("KillSessions(%s) = %d after RemoveUser already closed it, want 0", u1Key, killed)
+	}
 
 	if err := echoRoundTrip(c2); err != nil {
 		t.Fatalf("u2 session broken by killing u1: %v", err)

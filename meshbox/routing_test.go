@@ -375,6 +375,148 @@ func TestApplyRoutingClosesUnauthenticatedInboundSessions(t *testing.T) {
 	}
 }
 
+// routeInboundVia is a route rule that sends everything entering inboundTag
+// to out, matching by the stock sing-box "inbound" rule field (no meshbox
+// extension involved).
+func routeInboundVia(t *testing.T, inboundTag, out string) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"inbound": []string{inboundTag}, "action": "route", "outbound": out,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// startTwoInboundServer starts a server with two unauthenticated socks
+// inbounds (in-a, in-b) and only the direct outbound; final route is direct.
+func startTwoInboundServer(t *testing.T) (srv *meshbox.Server, proxyA, proxyB string) {
+	t.Helper()
+	portA := freeTCPPort(t)
+	portB := freeTCPPort(t)
+	cfg := map[string]any{
+		"log": map[string]any{"level": "error"},
+		"inbounds": []any{
+			map[string]any{"type": "socks", "tag": "in-a", "listen": "127.0.0.1", "listen_port": portA},
+			map[string]any{"type": "socks", "tag": "in-b", "listen": "127.0.0.1", "listen_port": portB},
+		},
+		"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}},
+		"route":     map[string]any{"final": "direct"},
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := meshbox.NewServer(meshbox.ServerConfig{RawConfig: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s, fmt.Sprintf("127.0.0.1:%d", portA), fmt.Sprintf("127.0.0.1:%d", portB)
+}
+
+// TestApplyRoutingInboundTargetedRouting demonstrates meshbox#2 item 3
+// ("set an inbound's outbound online") using the stock sing-box "inbound"
+// route-rule field (matching by inbound tag, not by user) through the
+// existing ApplyRouting transaction: no meshbox-side code change is needed
+// for this, since option.Rule's Inbound field and its matching RuleItem
+// (route/rule.InboundItem) are unconditionally registered by sing-box's
+// own DefaultRule construction and ApplyRouting parses and installs
+// arbitrary option.Rule JSON.
+//
+// It creates two inbounds and, live and without restart, routes in-a's
+// traffic through out-a and in-b's traffic through out-b, confirms each
+// inbound's sessions are attributed to its own outbound (removing one
+// outbound ends only the session that was routed through it), then swaps
+// in-b to a third outbound (out-c) and confirms traffic switches: the old
+// in-b session (on out-b) ends and a new in-b session lands on out-c.
+func TestApplyRoutingInboundTargetedRouting(t *testing.T) {
+	srv, proxyA, proxyB := startTwoInboundServer(t)
+	echo := startEchoTCP(t)
+
+	dial := func(proxy string) net.Conn {
+		t.Helper()
+		c, err := socks5Dial(proxy, echo)
+		if err != nil {
+			t.Fatalf("dial %s: %v", proxy, err)
+		}
+		if err := echoRoundTrip(c); err != nil {
+			t.Fatalf("echo %s: %v", proxy, err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+
+	// Route in-a via out-a and in-b via out-b, live.
+	if err := srv.ApplyRouting(meshbox.RoutingUpdate{
+		Outbounds: []json.RawMessage{
+			rawOutbound(t, map[string]any{"type": "direct", "tag": "out-a"}),
+			rawOutbound(t, map[string]any{"type": "direct", "tag": "out-b"}),
+		},
+		Rules: []json.RawMessage{
+			routeInboundVia(t, "in-a", "out-a"),
+			routeInboundVia(t, "in-b", "out-b"),
+		},
+	}); err != nil {
+		t.Fatalf("route in-a via out-a, in-b via out-b: %v", err)
+	}
+
+	connA := dial(proxyA)
+	connB1 := dial(proxyB)
+
+	// Removing out-a (and re-pointing in-a at direct) must end only connA,
+	// which proves in-a's sessions were attributed to out-a specifically,
+	// not to some shared default.
+	if err := srv.ApplyRouting(meshbox.RoutingUpdate{
+		Rules: []json.RawMessage{
+			routeInboundVia(t, "in-a", "direct"),
+			routeInboundVia(t, "in-b", "out-b"),
+		},
+		Remove: []string{"out-a"},
+	}); err != nil {
+		t.Fatalf("remove out-a: %v", err)
+	}
+	if d := waitConnClosed(t, connA, 2*time.Second); d > 2*time.Second {
+		t.Fatalf("connA (in-a via out-a) closed too late: %v", d)
+	}
+	if err := echoRoundTrip(connB1); err != nil {
+		t.Fatalf("connB1 (in-b via out-b) dropped when out-a was removed: %v", err)
+	}
+
+	// Swap in-b from out-b to a new out-c, live: the old connB1 session
+	// (still attributed to out-b) must end, and a fresh in-b dial must land
+	// on out-c.
+	if err := srv.ApplyRouting(meshbox.RoutingUpdate{
+		Outbounds: []json.RawMessage{rawOutbound(t, map[string]any{"type": "direct", "tag": "out-c"})},
+		Rules: []json.RawMessage{
+			routeInboundVia(t, "in-a", "direct"),
+			routeInboundVia(t, "in-b", "out-c"),
+		},
+		Remove: []string{"out-b"},
+	}); err != nil {
+		t.Fatalf("swap in-b to out-c: %v", err)
+	}
+	if d := waitConnClosed(t, connB1, 2*time.Second); d > 2*time.Second {
+		t.Fatalf("connB1 (in-b via out-b) closed too late after swap: %v", d)
+	}
+	connB2 := dial(proxyB)
+
+	// Confirm connB2 now rides out-c: removing out-c must end it.
+	if err := srv.ApplyRouting(meshbox.RoutingUpdate{
+		Rules:  []json.RawMessage{routeInboundVia(t, "in-b", "direct")},
+		Remove: []string{"out-c"},
+	}); err != nil {
+		t.Fatalf("remove out-c: %v", err)
+	}
+	if d := waitConnClosed(t, connB2, 2*time.Second); d > 2*time.Second {
+		t.Fatalf("connB2 (in-b via out-c) closed too late: %v", d)
+	}
+}
+
 // openFDs counts this process's open file descriptors (Linux only).
 func openFDs(t *testing.T) int {
 	t.Helper()

@@ -129,8 +129,10 @@ func (s *Server) isUserAllowed(inboundTag, userKey string) bool {
 		return true
 	}
 	for _, u := range s.users[inboundTag] {
-		if u.Key == userKey {
-			return true
+		for _, cred := range u.credentials() {
+			if credentialName(u.Key, cred.ID) == userKey {
+				return true
+			}
 		}
 	}
 	return false
@@ -452,6 +454,93 @@ func (s *Server) RemoveUser(tag string, userKey string) error {
 	return s.replaceUsersLocked(tag, cur)
 }
 
+// AddCredential adds or replaces one credential (matched by Credential.ID)
+// within an existing user slot keyed by key, on a running inbound. The
+// slot's other live credentials, and their sessions, are left undisturbed;
+// only the inbound's auth list is updated and re-published atomically. The
+// slot (tag, key) must already exist — use AddUser to create it first.
+func (s *Server) AddCredential(tag, key string, cred Credential) error {
+	if key == "" {
+		return errors.New("meshbox: user Key is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := slices.Clone(s.users[tag])
+	idx := -1
+	for i := range cur {
+		if cur[i].Key == key {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("meshbox: unknown user %q on inbound %q", key, tag)
+	}
+	u := cur[idx]
+	creds := slices.Clone(u.credentials())
+	replaced := false
+	for i := range creds {
+		if creds[i].ID == cred.ID {
+			creds[i] = cred
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		creds = append(creds, cred)
+	}
+	u.Credentials = creds
+	// Credentials now takes over from the legacy single-credential fields;
+	// clear them so the slot value does not carry stale, unused data.
+	u.UUID, u.Flow, u.Password = "", "", ""
+	cur[idx] = u
+	return s.replaceUsersLocked(tag, cur)
+}
+
+// RemoveCredential removes one credential by ID from an existing user slot,
+// keeping the slot's remaining credential(s) and their sessions live. It
+// refuses to remove a slot's last remaining credential — use RemoveUser to
+// delete the whole slot instead.
+func (s *Server) RemoveCredential(tag, key, credentialID string) error {
+	if key == "" {
+		return errors.New("meshbox: user Key is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := slices.Clone(s.users[tag])
+	idx := -1
+	for i := range cur {
+		if cur[i].Key == key {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("meshbox: unknown user %q on inbound %q", key, tag)
+	}
+	u := cur[idx]
+	creds := u.credentials()
+	if len(creds) <= 1 {
+		return fmt.Errorf("meshbox: user %q has only one credential; use RemoveUser to remove the slot", key)
+	}
+	next := make([]Credential, 0, len(creds)-1)
+	found := false
+	for _, c := range creds {
+		if c.ID == credentialID {
+			found = true
+			continue
+		}
+		next = append(next, c)
+	}
+	if !found {
+		return fmt.Errorf("meshbox: unknown credential %q for user %q", credentialID, key)
+	}
+	u.Credentials = next
+	u.UUID, u.Flow, u.Password = "", "", ""
+	cur[idx] = u
+	return s.replaceUsersLocked(tag, cur)
+}
+
 // ReplaceUsers atomically replaces the full user list on the inbound tag.
 func (s *Server) ReplaceUsers(tag string, users []User) error {
 	seen := make(map[string]struct{}, len(users))
@@ -501,11 +590,19 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 			return fmt.Errorf("meshbox: inbound %q does not support online user updates", tag)
 		}
 		vlessUsers := make([]option.VLESSUser, 0, len(users))
+		seen := make(map[string]struct{}, len(users))
 		for _, u := range users {
-			if u.UUID == "" {
-				return fmt.Errorf("meshbox: vless user %q requires UUID", u.Key)
+			for _, cred := range u.credentials() {
+				if cred.UUID == "" {
+					return fmt.Errorf("meshbox: vless user %q requires UUID", u.Key)
+				}
+				name := credentialName(u.Key, cred.ID)
+				if _, dup := seen[name]; dup {
+					return fmt.Errorf("meshbox: duplicate user key %q", name)
+				}
+				seen[name] = struct{}{}
+				vlessUsers = append(vlessUsers, option.VLESSUser{Name: name, UUID: cred.UUID, Flow: cred.Flow})
 			}
-			vlessUsers = append(vlessUsers, option.VLESSUser{Name: u.Key, UUID: u.UUID, Flow: u.Flow})
 		}
 		updater.UpdateUsers(vlessUsers)
 		s.users[tag] = users
@@ -517,11 +614,19 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 			return fmt.Errorf("meshbox: inbound %q does not support online user updates", tag)
 		}
 		hyUsers := make([]option.Hysteria2User, 0, len(users))
+		seen := make(map[string]struct{}, len(users))
 		for _, u := range users {
-			if u.Password == "" {
-				return fmt.Errorf("meshbox: hysteria2 user %q requires Password", u.Key)
+			for _, cred := range u.credentials() {
+				if cred.Password == "" {
+					return fmt.Errorf("meshbox: hysteria2 user %q requires Password", u.Key)
+				}
+				name := credentialName(u.Key, cred.ID)
+				if _, dup := seen[name]; dup {
+					return fmt.Errorf("meshbox: duplicate user key %q", name)
+				}
+				seen[name] = struct{}{}
+				hyUsers = append(hyUsers, option.Hysteria2User{Name: name, Password: cred.Password})
 			}
-			hyUsers = append(hyUsers, option.Hysteria2User{Name: u.Key, Password: u.Password})
 		}
 		updater.UpdateUsers(hyUsers)
 		s.users[tag] = users

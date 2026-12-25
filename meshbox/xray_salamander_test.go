@@ -497,9 +497,9 @@ func TestXrayHysteria2Salamander(t *testing.T) {
 	const (
 		sni      = "hy2-salamander.test"
 		userKey  = "uid_1:d1"
-		authPass = "hy2-auth-secret-1"
+		authPass = "hy2-auth-secret-1" //nolint:gosec // test fixture value
 		badAuth  = "hy2-auth-wrong"
-		obfsPass = "salamander-psk-secret-1"
+		obfsPass = "salamander-psk-secret-1" //nolint:gosec // test fixture value
 		badObfs  = "salamander-psk-wrong"
 	)
 

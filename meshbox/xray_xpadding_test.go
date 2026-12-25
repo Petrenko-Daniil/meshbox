@@ -125,7 +125,7 @@ func observeXPaddingRequest(t *testing.T, upstream *url.URL) (uint16, <-chan *ht
 	}))
 	t.Cleanup(transport.CloseIdleConnections)
 	t.Cleanup(server.Close)
-	return uint16(server.Listener.Addr().(*net.TCPAddr).Port), first
+	return uint16(server.Listener.Addr().(*net.TCPAddr).Port), first //nolint:gosec // test fixture value
 }
 
 func (c xpaddingCase) requestPadding(req *http.Request) string {
@@ -151,7 +151,7 @@ func (c xpaddingCase) setRequestPadding(req *http.Request, pad string) {
 	case "cookie":
 		req.Header.Del("Cookie")
 		if pad != "" {
-			req.AddCookie(&http.Cookie{Name: xpaddingKey, Value: pad})
+			req.AddCookie(&http.Cookie{Name: xpaddingKey, Value: pad}) //nolint:gosec // test fixture value
 		}
 	case "header":
 		req.Header.Del(xpaddingHeader)
@@ -190,7 +190,7 @@ func (c xpaddingCase) checkRequest(t *testing.T, req *http.Request) {
 		if strings.Trim(value, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") != "" {
 			t.Error("tokenish request contains non-base62 bytes")
 		}
-		n, tolerance = int(hpack.HuffmanEncodeLength(value)), 2
+		n, tolerance = int(hpack.HuffmanEncodeLength(value)), 2 //nolint:gosec // test fixture value
 	}
 	if n < xpaddingMin-tolerance || n > xpaddingMax+tolerance {
 		t.Errorf("first request padding length = %d, want %d-%d", n, xpaddingMin-tolerance, xpaddingMax+tolerance)

@@ -186,7 +186,7 @@ func observeXUDP(t *testing.T, upstream uint16, flow string, cert xudpTLS) (uint
 				}
 				var wantAddons []byte
 				if flow != "" {
-					wantAddons = append([]byte{0x0a, byte(len(flow))}, flow...)
+					wantAddons = append([]byte{0x0a, byte(len(flow))}, flow...) //nolint:gosec // test fixture value
 				}
 				if !bytes.Equal(header[18:len(header)-1], wantAddons) {
 					t.Errorf("VLESS add-ons do not advertise configured flow %q", flow)
@@ -218,7 +218,7 @@ func observeXUDP(t *testing.T, upstream uint16, flow string, cert xudpTLS) (uint
 		_ = listener.Close()
 		workers.Wait()
 	})
-	return uint16(listener.Addr().(*net.TCPAddr).Port), &observed
+	return uint16(listener.Addr().(*net.TCPAddr).Port), &observed //nolint:gosec // test fixture value
 }
 
 type xudpEcho struct {

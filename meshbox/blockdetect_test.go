@@ -466,7 +466,7 @@ func TestBlockDetectionLoopbackFixture(t *testing.T) {
 		sniBlocked = "blocked.reality.test"
 		hy2SNI     = "hy2.blockdetect.test"
 		vlessUUID  = "5c6d7e8f-1111-4222-8333-abcdefabcdef"
-		hy2Pass    = "hy2-probe-secret"
+		hy2Pass    = "hy2-probe-secret" //nolint:gosec // test fixture value
 
 		echoTarget  = "198.51.100.1:18500"
 		stallTarget = "198.51.100.2:18500"

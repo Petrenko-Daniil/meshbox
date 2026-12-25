@@ -299,7 +299,7 @@ func sendClientHello(t *testing.T, addr string, hello, trailing []byte, splitPac
 	}
 	defer func() { _ = rawConn.Close() }()
 
-	var writer net.Conn = rawConn
+	var writer = rawConn
 	if splitPacket || splitRecord {
 		writer = tf.NewConn(rawConn, context.Background(), splitPacket, splitRecord, fallbackDelay)
 	}
@@ -527,7 +527,7 @@ func TestTLSFragmentRealTLSHandshakeIntact(t *testing.T) {
 			if err != nil {
 				t.Fatalf("dial filter: %v", err)
 			}
-			var transport net.Conn = rawConn
+			var transport = rawConn
 			if mode.splitPacket || mode.splitRecord {
 				transport = tf.NewConn(rawConn, context.Background(), mode.splitPacket, mode.splitRecord, 50*time.Millisecond)
 			}

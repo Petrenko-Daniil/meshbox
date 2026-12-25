@@ -60,10 +60,12 @@ lint: src ## golangci-lint (skipped if not installed)
 	else echo "lint: golangci-lint not installed (make tools), skipped"; fi
 
 # Vision inside sing-vmess trips -race checkptr on an unsafe slice conversion,
-# so TestVision* runs separately with checkptr disabled.
+# so tests that drive Vision (TestVision*, TestHalfClose*) run separately with
+# checkptr disabled.
+CHECKPTR_OFF := ^(TestVision|TestHalfClose)
 test: src ## Run tests (full profile, -race)
-	$(GO) test -race -count=1 $(TESTFLAGS) -tags '$(TAGS)' -skip '^TestVision' ./...
-	$(GO) test -race -count=1 $(TESTFLAGS) -tags '$(TAGS)' -gcflags=all=-d=checkptr=0 -run '^TestVision' ./meshbox/
+	$(GO) test -race -count=1 $(TESTFLAGS) -tags '$(TAGS)' -skip '$(CHECKPTR_OFF)' ./...
+	$(GO) test -race -count=1 $(TESTFLAGS) -tags '$(TAGS)' -gcflags=all=-d=checkptr=0 -run '$(CHECKPTR_OFF)' ./meshbox/
 
 test-profiles: src ## Build and test every profile
 	@for t in '$(CLIENT_TAGS)' '$(SERVER_TAGS)' '$(AWG_TAGS)'; do \

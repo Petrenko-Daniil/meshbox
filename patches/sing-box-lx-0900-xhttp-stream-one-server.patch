@@ -1,0 +1,893 @@
+diff --git a/transport/v2rayxhttp/server.go b/transport/v2rayxhttp/server.go
+index cd5ed47..dd06021 100644
+--- a/transport/v2rayxhttp/server.go
++++ b/transport/v2rayxhttp/server.go
+@@ -3,7 +3,7 @@ package v2rayxhttp
+ // meshbox: server side of the XHTTP transport.
+ //
+ // Wire behavior mirrors Xray-core's splithttp hub (transport/internet/
+-// splithttp/hub.go, v26.11.9) for the modes the meshbox server supports:
++// splithttp/hub.go, v26.11.9):
+ //
+ //	download   : GET <path>/<session>        — the response body carries the
+ //	             server->client bytes for the life of the session.
+@@ -12,10 +12,13 @@ package v2rayxhttp
+ //	             (with optional keepalive padding) until the session ends.
+ //	packet-up  : POST <path>/<session>/<seq> — each request carries one
+ //	             upload packet; packets are reassembled in seq order.
++//	stream-one : POST <path>/                — one bidirectional HTTP stream;
++//	             the request body carries client->server bytes and the
++//	             response body carries server->client bytes.
+ //
+ // Session and seq placements, uplink data placements and X-Padding
+ // validation follow the same option set as the client (metaConfig).
+-// stream-one (a POST without a session id) and HTTP/3 are not served.
++// HTTP/3 is not served.
+ //
+ // TLS (plain or Reality) is terminated here, like the v2rayhttp server:
+ // net/http then speaks HTTP/1.1 or prior-knowledge HTTP/2 on the decrypted
+@@ -100,11 +103,12 @@ type Server struct {
+ 	maxBufferedBytes   int
+ 	sessionTimeout     time.Duration
+ 
+-	access      sync.Mutex
+-	sessions    map[string]*serverSession
+-	closed      bool
+-	done        chan struct{}
+-	janitorOnce sync.Once
++	access            sync.Mutex
++	sessions          map[string]*serverSession
++	streamOneSessions map[*serverSession]struct{}
++	closed            bool
++	done              chan struct{}
++	janitorOnce       sync.Once
+ }
+ 
+ // NewServer builds an XHTTP server transport from the same option set as the
+@@ -115,9 +119,7 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
+ 	switch mode {
+ 	case "", modeAuto:
+ 		mode = modeAuto
+-	case modePacketUp, modeStreamUp:
+-	case modeStreamOne:
+-		return nil, E.New("v2ray-xhttp: the server does not support mode stream-one")
++	case modePacketUp, modeStreamUp, modeStreamOne:
+ 	default:
+ 		return nil, E.New("v2ray-xhttp: unknown mode: ", mode)
+ 	}
+@@ -176,6 +178,7 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
+ 		maxBufferedBytes:   options.ServerMaxBufferedBytes,
+ 		sessionTimeout:     time.Duration(options.ServerSessionTimeout),
+ 		sessions:           make(map[string]*serverSession),
++		streamOneSessions:  make(map[*serverSession]struct{}),
+ 		done:               make(chan struct{}),
+ 	}
+ 	if s.maxEachPost <= 0 {
+@@ -263,10 +266,13 @@ func (s *Server) Close() error {
+ 	}
+ 	s.closed = true
+ 	close(s.done)
+-	sessions := make([]*serverSession, 0, len(s.sessions))
++	sessions := make([]*serverSession, 0, len(s.sessions)+len(s.streamOneSessions))
+ 	for _, session := range s.sessions {
+ 		sessions = append(sessions, session)
+ 	}
++	for session := range s.streamOneSessions {
++		sessions = append(sessions, session)
++	}
+ 	s.access.Unlock()
+ 	for _, session := range sessions {
+ 		session.close()
+@@ -278,7 +284,7 @@ func (s *Server) Close() error {
+ func (s *Server) SessionCount() int {
+ 	s.access.Lock()
+ 	defer s.access.Unlock()
+-	return len(s.sessions)
++	return len(s.sessions) + len(s.streamOneSessions)
+ }
+ 
+ func (s *Server) upsertSession(id string) (*serverSession, error) {
+@@ -290,7 +296,7 @@ func (s *Server) upsertSession(id string) (*serverSession, error) {
+ 	if session, loaded := s.sessions[id]; loaded {
+ 		return session, nil
+ 	}
+-	if len(s.sessions) >= s.maxSessions {
++	if len(s.sessions)+len(s.streamOneSessions) >= s.maxSessions {
+ 		return nil, errTooManySessions
+ 	}
+ 	session := newServerSession(s, id)
+@@ -298,9 +304,28 @@ func (s *Server) upsertSession(id string) (*serverSession, error) {
+ 	return session, nil
+ }
+ 
++func (s *Server) newStreamOneSession() (*serverSession, error) {
++	s.access.Lock()
++	defer s.access.Unlock()
++	if s.closed {
++		return nil, errServerClosed
++	}
++	if len(s.sessions)+len(s.streamOneSessions) >= s.maxSessions {
++		return nil, errTooManySessions
++	}
++	session := newServerSession(s, "")
++	session.streamOne = true
++	session.downloading = true
++	session.streaming = true
++	s.streamOneSessions[session] = struct{}{}
++	return session, nil
++}
++
+ func (s *Server) removeSession(session *serverSession) {
+ 	s.access.Lock()
+-	if s.sessions[session.id] == session {
++	if session.streamOne {
++		delete(s.streamOneSessions, session)
++	} else if s.sessions[session.id] == session {
+ 		delete(s.sessions, session.id)
+ 	}
+ 	s.access.Unlock()
+@@ -333,6 +358,11 @@ func (s *Server) reap(now time.Time) {
+ 			victims = append(victims, session)
+ 		}
+ 	}
++	for session := range s.streamOneSessions {
++		if session.expired(now, s.sessionTimeout) {
++			victims = append(victims, session)
++		}
++	}
+ 	s.access.Unlock()
+ 	for _, session := range victims {
+ 		if s.logger != nil {
+@@ -365,14 +395,18 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+ 	}
+ 	obfsPaddingAccepted := s.meta.xPaddingObfsMode && padding != ""
+ 	sessionID, seqStr := s.extractMeta(request)
+-	if sessionID == "" {
+-		s.reject(writer, request, http.StatusBadRequest, "stream-one is not supported")
+-		return
+-	}
+ 	if len(sessionID) > maxSessionIDLength {
+ 		s.reject(writer, request, http.StatusBadRequest, "session id too long")
+ 		return
+ 	}
++	if sessionID == "" {
++		if seqStr != "" || request.Method == http.MethodGet {
++			s.reject(writer, request, http.StatusBadRequest, "missing session id")
++			return
++		}
++		s.serveStreamOne(writer, request)
++		return
++	}
+ 	uplink := request.Method != http.MethodGet || seqStr != ""
+ 	switch {
+ 	case uplink && seqStr == "":
+@@ -391,17 +425,7 @@ func (s *Server) reject(writer http.ResponseWriter, request *http.Request, statu
+ 	}
+ }
+ 
+-func (s *Server) serveDownload(writer http.ResponseWriter, request *http.Request, sessionID string) {
+-	session, err := s.upsertSession(sessionID)
+-	if err != nil {
+-		s.reject(writer, request, http.StatusServiceUnavailable, err)
+-		return
+-	}
+-	if !session.attachDownload() {
+-		s.reject(writer, request, http.StatusConflict, "duplicate download for session ", sessionID)
+-		return
+-	}
+-	defer session.close()
++func (s *Server) startDownlinkResponse(writer http.ResponseWriter) (http.Flusher, bool) {
+ 	// Tell nginx-like proxies and caches to stream, not buffer, the body.
+ 	writer.Header().Set("X-Accel-Buffering", "no")
+ 	writer.Header().Set("Cache-Control", "no-store")
+@@ -411,18 +435,22 @@ func (s *Server) serveDownload(writer http.ResponseWriter, request *http.Request
+ 	writer.WriteHeader(http.StatusOK)
+ 	flusher, ok := writer.(http.Flusher)
+ 	if !ok {
+-		return
++		return nil, false
+ 	}
+ 	flusher.Flush()
++	return flusher, true
++}
+ 
++func (s *Server) runSessionConn(ctx context.Context, writer http.ResponseWriter, flusher http.Flusher, request *http.Request, session *serverSession) {
+ 	conn := newServerConn(session, writer, flusher, request)
+-	ctx := log.ContextWithNewID(request.Context())
++	handlerCtx := log.ContextWithNewID(ctx)
+ 	// The source is the TCP peer: X-Forwarded-For is client-controlled.
+ 	source := M.ParseSocksaddr(request.RemoteAddr).Unwrap()
+-	s.handler.NewConnectionEx(ctx, conn, source, M.Socksaddr{}, func(error) { conn.Close() })
++	s.handler.NewConnectionEx(handlerCtx, conn, source, M.Socksaddr{}, func(error) { conn.Close() })
++	session.markHandshakeDone()
+ 	// "A ResponseWriter may not be used after ServeHTTP has returned."
+ 	select {
+-	case <-request.Context().Done():
++	case <-ctx.Done():
+ 	case <-conn.done:
+ 	case <-session.done: // dropped by the janitor or the server closing
+ 	}
+@@ -430,8 +458,62 @@ func (s *Server) serveDownload(writer http.ResponseWriter, request *http.Request
+ 	conn.finish()
+ }
+ 
+-func (s *Server) serveStreamUp(writer http.ResponseWriter, request *http.Request, sessionID string, obfsPaddingAccepted bool) {
++func (s *Server) serveDownload(writer http.ResponseWriter, request *http.Request, sessionID string) {
++	if s.mode == modeStreamOne {
++		s.reject(writer, request, http.StatusBadRequest, "download is not allowed in stream-one mode")
++		return
++	}
++	session, err := s.upsertSession(sessionID)
++	if err != nil {
++		s.reject(writer, request, http.StatusServiceUnavailable, err)
++		return
++	}
++	if !session.attachDownload() {
++		s.reject(writer, request, http.StatusConflict, "duplicate download for session ", sessionID)
++		return
++	}
++	defer session.close()
++	flusher, ok := s.startDownlinkResponse(writer)
++	if !ok {
++		return
++	}
++	s.runSessionConn(request.Context(), writer, flusher, request, session)
++}
++
++func (s *Server) serveStreamOne(writer http.ResponseWriter, request *http.Request) {
+ 	if s.mode == modePacketUp {
++		s.reject(writer, request, http.StatusBadRequest, "stream-one is not allowed")
++		return
++	}
++	session, err := s.newStreamOneSession()
++	if err != nil {
++		s.reject(writer, request, http.StatusServiceUnavailable, err)
++		return
++	}
++	defer session.close()
++
++	// HTTP/1.1 would otherwise stop the body once the response starts.
++	_ = http.NewResponseController(writer).EnableFullDuplex()
++	flusher, ok := s.startDownlinkResponse(writer)
++	if !ok {
++		return
++	}
++
++	ctx := request.Context()
++	pumpDone := make(chan struct{})
++	go func() {
++		defer close(pumpDone)
++		s.pumpStreamBody(ctx, session, request.Body)
++	}()
++
++	s.runSessionConn(ctx, writer, flusher, request, session)
++	if err := http.NewResponseController(writer).SetReadDeadline(time.Now().Add(-time.Second)); err == nil {
++		<-pumpDone
++	}
++}
++
++func (s *Server) serveStreamUp(writer http.ResponseWriter, request *http.Request, sessionID string, obfsPaddingAccepted bool) {
++	if s.mode == modePacketUp || s.mode == modeStreamOne {
+ 		s.reject(writer, request, http.StatusBadRequest, "stream-up is not allowed")
+ 		return
+ 	}
+@@ -460,17 +542,36 @@ func (s *Server) serveStreamUp(writer http.ResponseWriter, request *http.Request
+ 		go s.streamUpKeepalive(guard, stop)
+ 	}
+ 	ctx := request.Context()
++	pumpDone := make(chan struct{})
++	go func() {
++		defer close(pumpDone)
++		s.pumpStreamBody(ctx, session, request.Body)
++	}()
++	// The response stays open for the session's life: a client reads its end
++	// as the end of the upload stream.
++	select {
++	case <-ctx.Done():
++	case <-session.done:
++	}
++	if err := http.NewResponseController(writer).SetReadDeadline(time.Now().Add(-time.Second)); err == nil {
++		<-pumpDone
++	}
++}
++
++func (s *Server) pumpStreamBody(ctx context.Context, session *serverSession, body io.ReadCloser) {
++	scratch := make([]byte, streamUpReadSize)
+ 	for {
+-		buffer := make([]byte, streamUpReadSize)
+-		n, readErr := request.Body.Read(buffer)
++		n, readErr := body.Read(scratch)
+ 		if n > 0 {
+-			if err := session.pushStream(ctx, buffer[:n]); err != nil {
++			chunk := make([]byte, n)
++			copy(chunk, scratch[:n])
++			if err := session.pushStream(ctx, chunk); err != nil {
+ 				return
+ 			}
+ 		}
+ 		if readErr == io.EOF {
+ 			session.closeUpload()
+-			break
++			return
+ 		}
+ 		if readErr != nil {
+ 			// The client abandoned the upload: the session is over.
+@@ -478,12 +579,6 @@ func (s *Server) serveStreamUp(writer http.ResponseWriter, request *http.Request
+ 			return
+ 		}
+ 	}
+-	// The response stays open for the session's life: a client reads its end
+-	// as the end of the upload stream.
+-	select {
+-	case <-ctx.Done():
+-	case <-session.done:
+-	}
+ }
+ 
+ func (s *Server) streamUpKeepalive(guard *responseGuard, stop chan struct{}) {
+@@ -502,7 +597,7 @@ func (s *Server) streamUpKeepalive(guard *responseGuard, stop chan struct{}) {
+ }
+ 
+ func (s *Server) servePacketUp(writer http.ResponseWriter, request *http.Request, sessionID, seqStr string) {
+-	if s.mode == modeStreamUp {
++	if s.mode == modeStreamUp || s.mode == modeStreamOne {
+ 		s.reject(writer, request, http.StatusBadRequest, "packet-up is not allowed")
+ 		return
+ 	}
+diff --git a/transport/v2rayxhttp/server_session.go b/transport/v2rayxhttp/server_session.go
+index a15af42..fcd2e6d 100644
+--- a/transport/v2rayxhttp/server_session.go
++++ b/transport/v2rayxhttp/server_session.go
+@@ -45,14 +45,16 @@ type serverSession struct {
+ 	maxBytes   int
+ 	// stalledSince is when the buffer last became non-empty without the
+ 	// packet the reader needs; zero when not stalled.
+-	stalledSince time.Time
+-	streamSeq    uint64
+-	streaming    bool
+-	uploadEOF    bool
+-	downloading  bool
+-	closed       bool
+-	readDeadline time.Time
+-	readTimer    *time.Timer
++	stalledSince  time.Time
++	streamSeq     uint64
++	streaming     bool
++	streamOne     bool
++	handshakeDone bool
++	uploadEOF     bool
++	downloading   bool
++	closed        bool
++	readDeadline  time.Time
++	readTimer     *time.Timer
+ }
+ 
+ func newServerSession(server *Server, id string) *serverSession {
+@@ -228,6 +230,14 @@ func (s *serverSession) setReadDeadline(t time.Time) {
+ 	s.cond.Broadcast()
+ }
+ 
++// markHandshakeDone records that handler.NewConnectionEx has returned
++// (authenticated and routed, or rejected).
++func (s *serverSession) markHandshakeDone() {
++	s.access.Lock()
++	s.handshakeDone = true
++	s.access.Unlock()
++}
++
+ // expired reports whether the janitor should drop the session.
+ func (s *serverSession) expired(now time.Time, timeout time.Duration) bool {
+ 	s.access.Lock()
+@@ -238,6 +248,12 @@ func (s *serverSession) expired(now time.Time, timeout time.Duration) bool {
+ 	if !s.downloading && now.Sub(s.created) > timeout {
+ 		return true
+ 	}
++	if s.downloading && !s.handshakeDone && now.Sub(s.created) > timeout {
++		return true
++	}
++	if s.streamOne && s.nextSeq == 0 && len(s.packets) == 0 && !s.uploadEOF && now.Sub(s.created) > timeout {
++		return true
++	}
+ 	return !s.stalledSince.IsZero() && now.Sub(s.stalledSince) > timeout
+ }
+ 
+diff --git a/transport/v2rayxhttp/server_test.go b/transport/v2rayxhttp/server_test.go
+index 42ba482..3bdd894 100644
+--- a/transport/v2rayxhttp/server_test.go
++++ b/transport/v2rayxhttp/server_test.go
+@@ -8,16 +8,19 @@ package v2rayxhttp
+ import (
+ 	"bytes"
+ 	"context"
++	"errors"
+ 	"io"
+ 	"net"
+ 	"net/http"
+ 	"net/http/httptest"
++	"runtime"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"testing"
+ 	"time"
+ 
++	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing/common/json/badoption"
+ 	M "github.com/sagernet/sing/common/metadata"
+@@ -136,7 +139,13 @@ func TestServerRejects(t *testing.T) {
+ 		{"bad path", "GET", "/nope/s", "example.com", pad, http.StatusNotFound},
+ 		{"no padding", "GET", "/xh/s", "example.com", "", http.StatusBadRequest},
+ 		{"short padding", "GET", "/xh/s", "example.com:443", "https://example.com/?x_padding=00", http.StatusBadRequest},
+-		{"stream-one", "POST", "/xh/", "example.com", pad, http.StatusBadRequest},
++		{"stream-one bad host", "POST", "/xh/", "other.com", pad, http.StatusNotFound},
++		{"stream-one bad path", "POST", "/nope/", "example.com", pad, http.StatusNotFound},
++		{"stream-one no path slash", "POST", "/xh", "example.com", pad, http.StatusNotFound},
++		{"stream-one no padding", "POST", "/xh/", "example.com", "", http.StatusBadRequest},
++		{"stream-one short padding", "POST", "/xh/", "example.com:443", "https://example.com/?x_padding=00", http.StatusBadRequest},
++		{"get without session", "GET", "/xh/", "example.com", pad, http.StatusBadRequest},
++		{"missing session with seq", "POST", "/xh//0", "example.com", pad, http.StatusBadRequest},
+ 		{"bad seq", "POST", "/xh/s/x1", "example.com", pad, http.StatusBadRequest},
+ 	}
+ 	for _, c := range cases {
+@@ -147,6 +156,28 @@ func TestServerRejects(t *testing.T) {
+ 	if n := ts.SessionCount(); n != 0 {
+ 		t.Errorf("rejected requests left %d sessions", n)
+ 	}
++
++	obfs := newTestServer(t, option.V2RayXHTTPOptions{
++		Host:              "example.com",
++		XPaddingObfsMode:  true,
++		XPaddingPlacement: placementHeader,
++		XPaddingHeader:    "X-Pad",
++		XPaddingBytes:     "10-20",
++	})
++	obfsReq, _ := http.NewRequest(http.MethodPost, obfs.http.URL+"/xh/", bytes.NewReader(nil))
++	obfsReq.Host = "example.com"
++	obfsReq.Header.Set("X-Pad", "short")
++	resp, err := obfs.http.Client().Do(obfsReq)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = resp.Body.Close()
++	if resp.StatusCode != http.StatusBadRequest {
++		t.Errorf("stream-one obfs short padding: %d, want 400", resp.StatusCode)
++	}
++	if n := obfs.SessionCount(); n != 0 {
++		t.Errorf("obfs rejected request left %d sessions", n)
++	}
+ }
+ 
+ func TestServerModeRestriction(t *testing.T) {
+@@ -154,12 +185,54 @@ func TestServerModeRestriction(t *testing.T) {
+ 	if got := packet.status(t, http.MethodPost, "/xh/a", []byte("x")); got != http.StatusBadRequest {
+ 		t.Errorf("stream-up on a packet-up server: %d", got)
+ 	}
++	if got := packet.status(t, http.MethodPost, "/xh/", []byte("x")); got != http.StatusBadRequest {
++		t.Errorf("stream-one on a packet-up server: %d", got)
++	}
++
+ 	stream := newTestServer(t, option.V2RayXHTTPOptions{Mode: modeStreamUp})
+ 	if got := stream.status(t, http.MethodPost, "/xh/a/0", []byte("x")); got != http.StatusBadRequest {
+ 		t.Errorf("packet-up on a stream-up server: %d", got)
+ 	}
+-	if _, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{Mode: modeStreamOne}, nil, nil); err == nil {
+-		t.Error("stream-one server accepted")
++	// Mirrors Xray v26.11.9: stream-up server accepts stream-one requests.
++	streamResp := stream.request(t, context.Background(), http.MethodPost, "/xh/", bytes.NewReader([]byte("x")))
++	if streamResp.StatusCode != http.StatusOK {
++		t.Errorf("stream-one on a stream-up server: %d, want 200", streamResp.StatusCode)
++	}
++	select {
++	case conn := <-stream.handler.conns:
++		_ = conn.Close()
++	case <-time.After(2 * time.Second):
++		t.Fatal("stream-one on stream-up server did not deliver conn")
++	}
++	_, _ = io.Copy(io.Discard, streamResp.Body)
++	_ = streamResp.Body.Close()
++
++	one := newTestServer(t, option.V2RayXHTTPOptions{Mode: modeStreamOne})
++	if got := one.status(t, http.MethodPost, "/xh/a", []byte("x")); got != http.StatusBadRequest {
++		t.Errorf("stream-up on a stream-one server: %d", got)
++	}
++	if got := one.status(t, http.MethodPost, "/xh/a/0", []byte("x")); got != http.StatusBadRequest {
++		t.Errorf("packet-up on a stream-one server: %d", got)
++	}
++	if got := one.status(t, http.MethodGet, "/xh/a", nil); got != http.StatusBadRequest {
++		t.Errorf("download on a stream-one server: %d", got)
++	}
++	oneResp := one.request(t, context.Background(), http.MethodPost, "/xh/", bytes.NewReader([]byte("x")))
++	if oneResp.StatusCode != http.StatusOK {
++		t.Errorf("stream-one on a stream-one server: %d, want 200", oneResp.StatusCode)
++	}
++	select {
++	case conn := <-one.handler.conns:
++		_ = conn.Close()
++	case <-time.After(2 * time.Second):
++		t.Fatal("stream-one on stream-one server did not deliver conn")
++	}
++	_, _ = io.Copy(io.Discard, oneResp.Body)
++	_ = oneResp.Body.Close()
++	waitFor(t, "stream-one session removed", func() bool { return one.SessionCount() == 0 })
++
++	if _, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{Mode: "bogus"}, nil, nil); err == nil {
++		t.Error("unknown mode server accepted")
+ 	}
+ }
+ 
+@@ -368,6 +441,374 @@ func TestServerStreamUp(t *testing.T) {
+ 	wg.Wait()
+ }
+ 
++func TestServerStreamOne(t *testing.T) {
++	for _, h2 := range []bool{false, true} {
++		name := "http1"
++		if h2 {
++			name = "http2"
++		}
++		t.Run(name, func(t *testing.T) {
++			handler := &captureHandler{conns: make(chan net.Conn, 16)}
++			server, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{
++				Path: "/xh",
++				Mode: modeStreamOne,
++			}, nil, handler)
++			if err != nil {
++				t.Fatal(err)
++			}
++			server.janitorOnce.Do(func() { go server.janitor() })
++			ts := httptest.NewUnstartedServer(server)
++			ts.EnableHTTP2 = h2
++			ts.StartTLS()
++			t.Cleanup(func() {
++				ts.Close()
++				_ = server.Close()
++			})
++
++			reader, writer := io.Pipe()
++			req, err := http.NewRequest(http.MethodPost, ts.URL+"/xh/", reader)
++			if err != nil {
++				t.Fatal(err)
++			}
++			req.Header.Set("Referer", ts.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
++
++			respCh := make(chan *http.Response, 1)
++			errCh := make(chan error, 1)
++			go func() {
++				r, err := ts.Client().Do(req)
++				if err != nil {
++					errCh <- err
++					return
++				}
++				respCh <- r
++			}()
++
++			var srvConn net.Conn
++			select {
++			case srvConn = <-handler.conns:
++			case err := <-errCh:
++				t.Fatalf("request failed: %v", err)
++			case <-time.After(5 * time.Second):
++				t.Fatal("timeout waiting for stream-one conn")
++			}
++
++			payload := bytes.Repeat([]byte("stream1-"), 4096)
++			go func() {
++				_, _ = writer.Write(payload)
++				_ = writer.Close()
++			}()
++
++			_ = srvConn.SetReadDeadline(time.Now().Add(5 * time.Second))
++			gotUp, err := io.ReadAll(srvConn)
++			if err != nil {
++				t.Fatalf("server ReadAll: %v", err)
++			}
++			if !bytes.Equal(gotUp, payload) {
++				t.Fatalf("upload len = %d, want %d", len(gotUp), len(payload))
++			}
++
++			reply := append([]byte("reply:"), payload...)
++			if _, err := srvConn.Write(reply); err != nil {
++				t.Fatalf("server Write: %v", err)
++			}
++			_ = srvConn.Close()
++
++			var resp *http.Response
++			select {
++			case resp = <-respCh:
++			case err := <-errCh:
++				t.Fatalf("client Do: %v", err)
++			case <-time.After(5 * time.Second):
++				t.Fatal("timeout waiting for response")
++			}
++			defer resp.Body.Close()
++			if resp.StatusCode != http.StatusOK {
++				t.Fatalf("status = %d, want 200", resp.StatusCode)
++			}
++			if resp.Header.Get("X-Padding") == "" || resp.Header.Get("Content-Type") != "text/event-stream" {
++				t.Fatalf("headers = %v", resp.Header)
++			}
++			gotDown, err := io.ReadAll(resp.Body)
++			if err != nil {
++				t.Fatalf("client ReadAll: %v", err)
++			}
++			if !bytes.Equal(gotDown, reply) {
++				t.Fatalf("reply len = %d, want %d", len(gotDown), len(reply))
++			}
++			waitFor(t, "stream-one session removed", func() bool { return server.SessionCount() == 0 })
++		})
++	}
++}
++
++func TestServerStreamOneLimitsAndTimeouts(t *testing.T) {
++	t.Run("max-sessions", func(t *testing.T) {
++		ts := newTestServer(t, option.V2RayXHTTPOptions{Mode: modeStreamOne, ServerMaxSessions: 1})
++		reader, writer := io.Pipe()
++		t.Cleanup(func() { _ = writer.Close() })
++		req, _ := http.NewRequest(http.MethodPost, ts.http.URL+"/xh/", reader)
++		req.Header.Set("Referer", ts.http.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
++		respCh := make(chan *http.Response, 1)
++		go func() {
++			r, err := ts.http.Client().Do(req)
++			if err == nil {
++				respCh <- r
++			}
++		}()
++		srvConn := <-ts.handler.conns
++		if got := ts.status(t, http.MethodPost, "/xh/", []byte("x")); got != http.StatusServiceUnavailable {
++			t.Fatalf("second stream-one session status = %d, want 503", got)
++		}
++		_ = srvConn.Close()
++		_ = writer.Close()
++		select {
++		case r := <-respCh:
++			_, _ = io.Copy(io.Discard, r.Body)
++			_ = r.Body.Close()
++		case <-time.After(5 * time.Second):
++			t.Fatal("first response did not finish")
++		}
++		waitFor(t, "session removed", func() bool { return ts.SessionCount() == 0 })
++	})
++
++	t.Run("max-header-bytes", func(t *testing.T) {
++		ln, err := net.Listen("tcp", "127.0.0.1:0")
++		if err != nil {
++			t.Fatal(err)
++		}
++		server, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{
++			Path:                 "/xh",
++			Mode:                 modeStreamOne,
++			ServerMaxHeaderBytes: 256,
++		}, nil, &captureHandler{conns: make(chan net.Conn, 4)})
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() {
++			_ = server.Close()
++			_ = ln.Close()
++		})
++		go func() { _ = server.Serve(ln) }()
++
++		baseURL := "http://" + ln.Addr().String()
++		req, _ := http.NewRequest(http.MethodPost, baseURL+"/xh/", bytes.NewReader([]byte("x")))
++		req.Header.Set("Referer", baseURL+"/xh/?x_padding="+strings.Repeat("0", 200))
++		req.Header.Set("X-Oversized", strings.Repeat("A", 8192))
++		resp, err := (&http.Client{}).Do(req)
++		if err == nil {
++			_ = resp.Body.Close()
++			if resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
++				t.Fatalf("oversized header status = %d, want 431", resp.StatusCode)
++			}
++		}
++		if server.SessionCount() != 0 {
++			t.Fatalf("SessionCount = %d, want 0", server.SessionCount())
++		}
++	})
++
++	t.Run("buffer-backpressure", func(t *testing.T) {
++		ts := newTestServer(t, option.V2RayXHTTPOptions{
++			Mode:                   modeStreamOne,
++			ServerMaxBufferedBytes: 1024,
++			ScMaxBufferedPosts:     2,
++			ScMaxEachPostBytes:     "1024",
++		})
++		session, err := ts.newStreamOneSession()
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(session.close)
++		ctx := context.Background()
++		if err := session.pushStream(ctx, bytes.Repeat([]byte("A"), 512)); err != nil {
++			t.Fatal(err)
++		}
++		if err := session.pushStream(ctx, bytes.Repeat([]byte("B"), 512)); err != nil {
++			t.Fatal(err)
++		}
++		blocked := make(chan error, 1)
++		go func() {
++			blocked <- session.pushStream(ctx, bytes.Repeat([]byte("C"), 64))
++		}()
++		select {
++		case err := <-blocked:
++			t.Fatalf("pushStream returned %v instead of blocking at buffer limit", err)
++		case <-time.After(100 * time.Millisecond):
++		}
++		got := make([]byte, 1088)
++		if _, err := io.ReadFull(session, got); err != nil {
++			t.Fatal(err)
++		}
++		select {
++		case err := <-blocked:
++			if err != nil {
++				t.Fatalf("released pushStream failed: %v", err)
++			}
++		case <-time.After(3 * time.Second):
++			t.Fatal("pushStream remained blocked after draining")
++		}
++	})
++
++	t.Run("stalled-body-timeout", func(t *testing.T) {
++		for _, partialHandshake := range []bool{false, true} {
++			name := "empty"
++			if partialHandshake {
++				name = "partial-handshake"
++			}
++			t.Run(name, func(t *testing.T) {
++				var handlerErr = make(chan error, 1)
++				var handler adapter.V2RayServerTransportHandler
++				if partialHandshake {
++					handler = handshakeReadHandler{need: 18, errCh: handlerErr}
++				} else {
++					handler = &captureHandler{conns: make(chan net.Conn, 4)}
++				}
++				server, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{
++					Path:                 "/xh",
++					Mode:                 modeStreamOne,
++					ServerSessionTimeout: badoption.Duration(200 * time.Millisecond),
++				}, nil, handler)
++				if err != nil {
++					t.Fatal(err)
++				}
++				server.janitorOnce.Do(func() { go server.janitor() })
++				ts := httptest.NewUnstartedServer(server)
++				ts.EnableHTTP2 = true
++				ts.StartTLS()
++				t.Cleanup(func() {
++					ts.Close()
++					_ = server.Close()
++				})
++
++				// Warm up HTTP/2 client+server connection pool before measuring baseline.
++				warmResp := func() {
++					r, err := http.NewRequest(http.MethodPost, ts.URL+"/xh/", bytes.NewReader([]byte("w")))
++					if err != nil {
++						t.Fatal(err)
++					}
++					r.Header.Set("Referer", ts.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
++					resp, err := ts.Client().Do(r)
++					if err != nil {
++						t.Fatal(err)
++					}
++					if !partialHandshake {
++						c := <-handler.(*captureHandler).conns
++						_ = c.Close()
++					} else {
++						<-handlerErr
++					}
++					_, _ = io.Copy(io.Discard, resp.Body)
++					_ = resp.Body.Close()
++				}
++				warmResp()
++				waitFor(t, "warmup session removed", func() bool { return server.SessionCount() == 0 })
++				baseG := runtime.NumGoroutine()
++
++				for range 3 {
++					reader, writer := io.Pipe()
++					req, _ := http.NewRequest(http.MethodPost, ts.URL+"/xh/", reader)
++					req.Header.Set("Referer", ts.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
++					resp, err := ts.Client().Do(req)
++					if err != nil {
++						_ = writer.Close()
++						t.Fatal(err)
++					}
++					if partialHandshake {
++						if _, err := writer.Write([]byte("12345")); err != nil {
++							_ = writer.Close()
++							t.Fatal(err)
++						}
++					}
++					// Never finish sending body or close writer: janitor must drop it.
++					waitFor(t, "stalled stream-one session dropped", func() bool { return server.SessionCount() == 0 })
++					done := make(chan struct{})
++					go func() {
++						_, _ = io.Copy(io.Discard, resp.Body)
++						_ = resp.Body.Close()
++						close(done)
++					}()
++					select {
++					case <-done:
++					case <-time.After(3 * time.Second):
++						_ = writer.Close()
++						t.Fatal("stalled stream-one response remained open after session timeout")
++					}
++					_ = writer.Close()
++					if partialHandshake {
++						select {
++						case err := <-handlerErr:
++							if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
++								t.Fatalf("unexpected handshake read err: %v", err)
++							}
++						case <-time.After(2 * time.Second):
++							t.Fatal("handshake handler did not unblock")
++						}
++					}
++				}
++				waitFor(t, "goroutines settled", func() bool { return runtime.NumGoroutine() <= baseG+2 })
++			})
++		}
++	})
++
++	t.Run("close-unblocks-stalled-body", func(t *testing.T) {
++		ts := newTestServer(t, option.V2RayXHTTPOptions{Mode: modeStreamOne})
++		// Warm up HTTP/2 client+server connection pool before measuring baseline.
++		warmReq, _ := http.NewRequest(http.MethodPost, ts.http.URL+"/xh/", bytes.NewReader([]byte("w")))
++		warmReq.Header.Set("Referer", ts.http.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
++		warmResp, err := ts.http.Client().Do(warmReq)
++		if err != nil {
++			t.Fatal(err)
++		}
++		_ = (<-ts.handler.conns).Close()
++		_, _ = io.Copy(io.Discard, warmResp.Body)
++		_ = warmResp.Body.Close()
++		waitFor(t, "warmup session removed", func() bool { return ts.SessionCount() == 0 })
++		baseG := runtime.NumGoroutine()
++
++		for range 3 {
++			reader, writer := io.Pipe()
++			req, _ := http.NewRequest(http.MethodPost, ts.http.URL+"/xh/", reader)
++			req.Header.Set("Referer", ts.http.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
++			resp, err := ts.http.Client().Do(req)
++			if err != nil {
++				_ = writer.Close()
++				t.Fatal(err)
++			}
++			srvConn := <-ts.handler.conns
++			start := time.Now()
++			_ = srvConn.Close()
++			done := make(chan struct{})
++			go func() {
++				_, _ = io.Copy(io.Discard, resp.Body)
++				_ = resp.Body.Close()
++				close(done)
++			}()
++			select {
++			case <-done:
++			case <-time.After(2 * time.Second):
++				_ = writer.Close()
++				t.Fatal("response remained open > 2s after conn.Close()")
++			}
++			_ = writer.Close()
++			if elapsed := time.Since(start); elapsed > 2*time.Second {
++				t.Fatalf("close took %v", elapsed)
++			}
++			waitFor(t, "session removed", func() bool { return ts.SessionCount() == 0 })
++		}
++		waitFor(t, "goroutines settled", func() bool { return runtime.NumGoroutine() <= baseG+2 })
++	})
++}
++
++type handshakeReadHandler struct {
++	need  int
++	errCh chan<- error
++}
++
++func (h handshakeReadHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
++	buf := make([]byte, h.need)
++	_, err := io.ReadFull(conn, buf)
++	h.errCh <- err
++	_ = conn.Close()
++}
++
+ func waitFor(t *testing.T, what string, cond func() bool) {
+ 	t.Helper()
+ 	deadline := time.Now().Add(5 * time.Second)

@@ -59,6 +59,7 @@ type xrayInbound struct {
 	port      uint16
 	flow      string
 	xhttpPath string
+	xhttpMode string
 }
 
 type xrayProc struct {
@@ -165,8 +166,12 @@ func startXrayServer(t *testing.T, bin, uuid, sni string, camo *realityCamouflag
 			},
 		}
 		if in.xhttpPath != "" {
+			xhttpMode := in.xhttpMode
+			if xhttpMode == "" {
+				xhttpMode = "auto"
+			}
 			stream["network"] = "xhttp"
-			stream["xhttpSettings"] = map[string]any{"path": in.xhttpPath, "mode": "auto"}
+			stream["xhttpSettings"] = map[string]any{"path": in.xhttpPath, "mode": xhttpMode}
 		}
 		inbounds = append(inbounds, map[string]any{
 			"listen":         "127.0.0.1",

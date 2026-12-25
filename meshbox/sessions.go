@@ -403,14 +403,58 @@ type trackedServerConn struct {
 	net.Conn
 	closeOnce sync.Once
 	onClose   func()
+
+	watchMu  sync.Mutex
+	closed   bool
+	watchGen uint64
+	onClosed func()
+}
+
+// WatchClose registers fn to run when this tracked connection is closed (such as
+// by KillSessions or RemoveUser), enabling half-closed relays to tear down
+// the opposite direction immediately.
+func (c *trackedServerConn) WatchClose(fn func()) func() bool {
+	c.watchMu.Lock()
+	if c.closed {
+		c.watchMu.Unlock()
+		fn()
+		return func() bool { return false }
+	}
+	c.watchGen++
+	gen := c.watchGen
+	c.onClosed = fn
+	c.watchMu.Unlock()
+	return func() bool {
+		c.watchMu.Lock()
+		had := c.onClosed != nil && c.watchGen == gen
+		if had {
+			c.onClosed = nil
+		}
+		c.watchMu.Unlock()
+		return had
+	}
 }
 
 func (c *trackedServerConn) Close() error {
-	c.closeOnce.Do(c.onClose)
-	return common.Close(c.Conn)
+	var fn func()
+	c.closeOnce.Do(func() {
+		c.watchMu.Lock()
+		c.closed = true
+		fn = c.onClosed
+		c.onClosed = nil
+		c.watchMu.Unlock()
+		c.onClose()
+	})
+	err := common.Close(c.Conn)
+	if fn != nil {
+		fn()
+	}
+	return err
 }
 
-func (c *trackedServerConn) Upstream() any { return c.Conn }
+func (c *trackedServerConn) ReaderReplaceable() bool { return true }
+func (c *trackedServerConn) WriterReplaceable() bool { return true }
+func (c *trackedServerConn) Upstream() any           { return c.Conn }
 
 type trackedServerPacketConn struct {
 	N.PacketConn

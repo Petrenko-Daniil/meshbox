@@ -1,0 +1,431 @@
+diff --git a/common/tls/reality_client.go b/common/tls/reality_client.go
+index 5bf1469..8a958aa 100644
+--- a/common/tls/reality_client.go
++++ b/common/tls/reality_client.go
+@@ -24,6 +24,7 @@ import (
+ 	"net/http"
+ 	"reflect"
+ 	"strings"
++	"sync/atomic"
+ 	"time"
+ 	"unsafe"
+ 
+@@ -168,7 +169,7 @@ func (e *RealityClientConfig) ClientHandshake(ctx context.Context, conn net.Conn
+ 	}
+ 
+ 	releaseHandshakeState(uConn) // lx: SPEC 122 — drop the ClientHello, key shares and extensions after a verified handshake
+-	return &realityClientConnWrapper{uConn}, nil
++	return &realityClientConnWrapper{UConn: uConn}, nil
+ }
+ 
+ // prepareClientHello builds the REALITY ClientHello on conn without sending it:
+@@ -398,8 +399,36 @@ func (c *realityVerifier) VerifyPeerCertificate(rawCerts [][]byte, verifiedChain
+ 	return nil
+ }
+ 
++type realityCloseState struct {
++	closed             atomic.Bool
++	closeWriteInFlight atomic.Int32
++}
++
++func (s *realityCloseState) closeWrite(conn interface{ CloseWrite() error }) error {
++	s.closeWriteInFlight.Add(1)
++	defer s.closeWriteInFlight.Add(-1)
++	if s.closed.Load() {
++		return net.ErrClosed
++	}
++	return conn.CloseWrite()
++}
++
++func (s *realityCloseState) close(conn interface {
++	NetConn() net.Conn
++	Close() error
++}) error {
++	s.closed.Store(true)
++	if s.closeWriteInFlight.Load() > 0 {
++		if netConn := conn.NetConn(); netConn != nil {
++			_ = netConn.Close()
++		}
++	}
++	return conn.Close()
++}
++
+ type realityClientConnWrapper struct {
+ 	*utls.UConn
++	closeState realityCloseState
+ }
+ 
+ func (c *realityClientConnWrapper) ConnectionState() tls.ConnectionState {
+@@ -425,10 +454,15 @@ func (c *realityClientConnWrapper) Upstream() any {
+ 	return c.UConn
+ }
+ 
+-// Due to low implementation quality, the reality server intercepted half close and caused memory leaks.
+-// We fixed it by calling Close() directly.
++// CloseWrite sends a TLS close_notify alert without tearing down the read
++// half of the REALITY connection; route/conn.go bounds the remaining half-closed
++// lifetime if the peer stays silent.
+ func (c *realityClientConnWrapper) CloseWrite() error {
+-	return c.Close()
++	return c.closeState.closeWrite(c.UConn)
++}
++
++func (c *realityClientConnWrapper) Close() error {
++	return c.closeState.close(c.UConn)
+ }
+ 
+ func (c *realityClientConnWrapper) ReaderReplaceable() bool {
+diff --git a/common/tls/reality_halfclose_test.go b/common/tls/reality_halfclose_test.go
+new file mode 100644
+index 0000000..d2f17f1
+--- /dev/null
++++ b/common/tls/reality_halfclose_test.go
+@@ -0,0 +1,317 @@
++//go:build with_utls
++
++package tls
++
++import (
++	"bytes"
++	"context"
++	"crypto/ecdh"
++	"crypto/rand"
++	stdtls "crypto/tls"
++	"encoding/base64"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"runtime"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
++	"github.com/sagernet/sing/common/logger"
++	N "github.com/sagernet/sing/common/network"
++
++	"github.com/stretchr/testify/require"
++)
++
++func startRealityHalfClosePair(t *testing.T) (clientConn Conn, serverConn Conn) {
++	t.Helper()
++	target, err := stdtls.Listen("tcp", "127.0.0.1:0", &stdtls.Config{
++		Certificates: []stdtls.Certificate{realityTestCert(t, "hc.example")},
++		MinVersion:   stdtls.VersionTLS13,
++	})
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = target.Close() })
++	go func() {
++		for {
++			c, err := target.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer c.Close()
++				_, _ = io.Copy(io.Discard, c)
++			}()
++		}
++	}()
++	targetAddr := target.Addr().(*net.TCPAddr)
++
++	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	serverConfig, err := NewRealityServer(context.Background(), logger.NOP(), option.InboundTLSOptions{
++		Enabled:    true,
++		ServerName: "hc.example",
++		Reality: &option.InboundRealityOptions{
++			Enabled: true,
++			Handshake: option.InboundRealityHandshakeOptions{
++				ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(targetAddr.Port)},
++			},
++			PrivateKey: base64.RawURLEncoding.EncodeToString(privateKey.Bytes()),
++			ShortID:    badoption.Listable[string]{"0123abcd"},
++		},
++	})
++	require.NoError(t, err)
++
++	clientConfig, err := NewRealityClient(context.Background(), logger.NOP(), "hc.example", option.OutboundTLSOptions{
++		Enabled:    true,
++		ServerName: "hc.example",
++		UTLS:       &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome"},
++		Reality: &option.OutboundRealityOptions{
++			Enabled:   true,
++			PublicKey: base64.RawURLEncoding.EncodeToString(privateKey.PublicKey().Bytes()),
++			ShortID:   "0123abcd",
++		},
++	})
++	require.NoError(t, err)
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = ln.Close() })
++
++	accepted := make(chan Conn, 1)
++	acceptErr := make(chan error, 1)
++	go func() {
++		raw, err := ln.Accept()
++		if err != nil {
++			acceptErr <- err
++			return
++		}
++		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++		defer cancel()
++		sc, err := ServerHandshake(ctx, raw, serverConfig)
++		if err != nil {
++			_ = raw.Close()
++			acceptErr <- err
++			return
++		}
++		accepted <- sc
++	}()
++
++	rawClient, err := net.DialTimeout("tcp", ln.Addr().String(), 3*time.Second)
++	require.NoError(t, err)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	cc, err := clientConfig.(*RealityClientConfig).ClientHandshake(ctx, rawClient)
++	if err != nil {
++		_ = rawClient.Close()
++		t.Fatalf("ClientHandshake: %v", err)
++	}
++
++	select {
++	case sc := <-accepted:
++		t.Cleanup(func() {
++			_ = cc.Close()
++			_ = sc.Close()
++		})
++		return cc, sc
++	case err := <-acceptErr:
++		_ = cc.Close()
++		t.Fatalf("ServerHandshake: %v", err)
++		return nil, nil
++	}
++}
++
++func TestRealityConnHalfCloseClientThenServer(t *testing.T) {
++	cc, sc := startRealityHalfClosePair(t)
++
++	_, err := cc.Write([]byte("hello"))
++	require.NoError(t, err)
++
++	cw, ok := N.UnwrapWriter(cc).(N.WriteCloser)
++	require.True(t, ok, "client wrapper must expose N.WriteCloser")
++	require.NoError(t, cw.CloseWrite())
++
++	// Server must observe "hello" then EOF while write half remains open.
++	_ = sc.SetReadDeadline(time.Now().Add(5 * time.Second))
++	req, err := io.ReadAll(sc)
++	require.NoError(t, err)
++	require.Equal(t, []byte("hello"), req)
++
++	_, err = sc.Write([]byte("world"))
++	require.NoError(t, err)
++
++	sw, ok := N.UnwrapWriter(sc).(N.WriteCloser)
++	require.True(t, ok, "server wrapper must expose N.WriteCloser")
++	require.NoError(t, sw.CloseWrite())
++
++	_ = cc.SetReadDeadline(time.Now().Add(5 * time.Second))
++	resp, err := io.ReadAll(cc)
++	require.NoError(t, err)
++	require.Equal(t, []byte("world"), resp)
++}
++
++func TestRealityConnHalfCloseServerThenClient(t *testing.T) {
++	cc, sc := startRealityHalfClosePair(t)
++
++	_, err := sc.Write([]byte("server-first"))
++	require.NoError(t, err)
++	sw, ok := N.UnwrapWriter(sc).(N.WriteCloser)
++	require.True(t, ok)
++	require.NoError(t, sw.CloseWrite())
++
++	_ = cc.SetReadDeadline(time.Now().Add(5 * time.Second))
++	got, err := io.ReadAll(cc)
++	require.NoError(t, err)
++	require.Equal(t, []byte("server-first"), got)
++
++	_, err = cc.Write([]byte("client-still-writes"))
++	require.NoError(t, err)
++	cw, ok := N.UnwrapWriter(cc).(N.WriteCloser)
++	require.True(t, ok)
++	require.NoError(t, cw.CloseWrite())
++
++	_ = sc.SetReadDeadline(time.Now().Add(5 * time.Second))
++	up, err := io.ReadAll(sc)
++	require.NoError(t, err)
++	require.Equal(t, []byte("client-still-writes"), up)
++}
++
++func saturateRealitySendBuffer(t *testing.T, writer net.Conn) {
++	t.Helper()
++	chunk := bytes.Repeat([]byte("A"), 64*1024)
++	for {
++		_ = writer.SetWriteDeadline(time.Now().Add(40 * time.Millisecond))
++		_, err := writer.Write(chunk)
++		if err != nil {
++			var ne net.Error
++			require.True(t, errors.As(err, &ne) && ne.Timeout(), "expected write timeout saturating send buffer, got %v", err)
++			_ = writer.SetWriteDeadline(time.Time{})
++			return
++		}
++	}
++}
++
++func countRealityTestFDs(t *testing.T) int {
++	t.Helper()
++	entries, err := os.ReadDir("/proc/self/fd")
++	require.NoError(t, err)
++	return len(entries)
++}
++
++func TestRealityConnCloseUnblocksStalledCloseWrite(t *testing.T) {
++	for _, tc := range []struct {
++		name      string
++		closeSide string
++	}{
++		{name: "client", closeSide: "client"},
++		{name: "server", closeSide: "server"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cc, sc := startRealityHalfClosePair(t)
++			var writer, peer net.Conn
++			if tc.closeSide == "client" {
++				writer, peer = cc, sc
++			} else {
++				writer, peer = sc, cc
++			}
++			_ = peer // peer intentionally never reads
++
++			saturateRealitySendBuffer(t, writer)
++			cw, ok := N.UnwrapWriter(writer).(N.WriteCloser)
++			require.True(t, ok)
++
++			cwDone := make(chan error, 1)
++			go func() {
++				cwDone <- cw.CloseWrite()
++			}()
++			// Give CloseWrite time to enter sendAlertLocked on the full TCP buffer.
++			time.Sleep(30 * time.Millisecond)
++
++			start := time.Now()
++			closeDone := make(chan error, 1)
++			go func() {
++				closeDone <- writer.Close()
++			}()
++
++			select {
++			case <-closeDone:
++			case <-time.After(1500 * time.Millisecond):
++				t.Fatalf("Close() stalled behind CloseWrite() on non-reading peer (> 1.5s)")
++			}
++			select {
++			case err := <-cwDone:
++				require.Error(t, err)
++			case <-time.After(1500 * time.Millisecond):
++				t.Fatalf("CloseWrite() did not unblock after Close() (> 1.5s)")
++			}
++			require.Less(t, time.Since(start), 1500*time.Millisecond)
++			_ = peer.Close()
++		})
++	}
++}
++
++func TestRealityConnCloseWriteAfterCloseAndRaceStress(t *testing.T) {
++	runtime.GC()
++	baseG := runtime.NumGoroutine()
++	baseFD := countRealityTestFDs(t)
++
++	t.Run("close-write-after-close", func(t *testing.T) {
++		cc, _ := startRealityHalfClosePair(t)
++		cw, ok := N.UnwrapWriter(cc).(N.WriteCloser)
++		require.True(t, ok)
++		require.NoError(t, cc.Close())
++		require.ErrorIs(t, cw.CloseWrite(), net.ErrClosed)
++
++		_, sc := startRealityHalfClosePair(t)
++		sw, ok := N.UnwrapWriter(sc).(N.WriteCloser)
++		require.True(t, ok)
++		require.NoError(t, sc.Close())
++		require.ErrorIs(t, sw.CloseWrite(), net.ErrClosed)
++	})
++
++	t.Run("concurrent-closewrite-and-close", func(t *testing.T) {
++		for range 12 {
++			cc, sc := startRealityHalfClosePair(t)
++			for _, c := range []Conn{cc, sc} {
++				wc, ok := N.UnwrapWriter(c).(N.WriteCloser)
++				require.True(t, ok)
++				var wg sync.WaitGroup
++				start := make(chan struct{})
++				wg.Add(3)
++				go func() {
++					defer wg.Done()
++					<-start
++					_ = wc.CloseWrite()
++				}()
++				go func() {
++					defer wg.Done()
++					<-start
++					_ = wc.CloseWrite()
++				}()
++				go func() {
++					defer wg.Done()
++					<-start
++					_ = c.Close()
++				}()
++				close(start)
++				wg.Wait()
++			}
++		}
++	})
++
++	deadline := time.Now().Add(2 * time.Second)
++	for {
++		runtime.GC()
++		g := runtime.NumGoroutine()
++		fd := countRealityTestFDs(t)
++		if g <= baseG+2 && fd <= baseFD+2 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("leaked resources: goroutines=%d (base=%d), fds=%d (base=%d)", g, baseG, fd, baseFD)
++		}
++		time.Sleep(25 * time.Millisecond)
++	}
++}
+diff --git a/common/tls/reality_server.go b/common/tls/reality_server.go
+index 5dda81a..3eee43a 100644
+--- a/common/tls/reality_server.go
++++ b/common/tls/reality_server.go
+@@ -238,6 +238,7 @@ var _ Conn = (*realityConnWrapper)(nil)
+ 
+ type realityConnWrapper struct {
+ 	*utls.Conn
++	closeState realityCloseState
+ }
+ 
+ func (c *realityConnWrapper) ConnectionState() ConnectionState {
+@@ -263,10 +264,15 @@ func (c *realityConnWrapper) Upstream() any {
+ 	return c.Conn
+ }
+ 
+-// Due to low implementation quality, the reality server intercepted half close and caused memory leaks.
+-// We fixed it by calling Close() directly.
++// CloseWrite sends a TLS close_notify alert without closing the underlying TCP
++// socket so the remaining direction can deliver its reply; half-closed relay
++// connections are bounded by route/conn.go.
+ func (c *realityConnWrapper) CloseWrite() error {
+-	return c.Close()
++	return c.closeState.closeWrite(c.Conn)
++}
++
++func (c *realityConnWrapper) Close() error {
++	return c.closeState.close(c.Conn)
+ }
+ 
+ func (c *realityConnWrapper) ReaderReplaceable() bool {

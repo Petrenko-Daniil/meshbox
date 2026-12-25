@@ -1,0 +1,367 @@
+diff --git a/transport/v2rayxhttp/conn.go b/transport/v2rayxhttp/conn.go
+index f19b555..27aaabe 100644
+--- a/transport/v2rayxhttp/conn.go
++++ b/transport/v2rayxhttp/conn.go
+@@ -334,6 +334,7 @@ type writeDeadline struct {
+ 	access sync.Mutex
+ 	reader *io.PipeReader
+ 	timer  *time.Timer
++	closed bool
+ }
+ 
+ // set arms (or re-arms) the write deadline. A zero time clears it; a time in the
+@@ -345,7 +346,7 @@ func (d *writeDeadline) set(t time.Time) error {
+ 		d.timer.Stop()
+ 		d.timer = nil
+ 	}
+-	if t.IsZero() || d.reader == nil {
++	if t.IsZero() || d.reader == nil || d.closed {
+ 		return nil
+ 	}
+ 	if delay := time.Until(t); delay <= 0 {
+@@ -358,11 +359,12 @@ func (d *writeDeadline) set(t time.Time) error {
+ 	return nil
+ }
+ 
+-// stop releases the timer; called from Close so an armed deadline cannot outlive
+-// the conn.
++// stop releases the timer; called from Close and CloseWrite so an armed
++// deadline cannot outlive or be re-armed on a finished upload pipe.
+ func (d *writeDeadline) stop() {
+ 	d.access.Lock()
+ 	defer d.access.Unlock()
++	d.closed = true
+ 	if d.timer != nil {
+ 		d.timer.Stop()
+ 		d.timer = nil
+@@ -526,6 +528,7 @@ type streamConn struct {
+ 	readerErr  error
+ 	serverAddr M.Socksaddr
+ 	closeOnce  sync.Once
++	closed     atomic.Bool
+ 	// lx: 050 — deadlines; without them a blocked Write/Read is unkillable.
+ 	writeDeadline writeDeadline
+ 	readDeadline  *readDeadline
+@@ -611,8 +614,19 @@ func (c *streamConn) Write(b []byte) (int, error) {
+ 	return c.writer.Write(b)
+ }
+ 
++// CloseWrite ends the upload stream so the HTTP client finishes the request
++// body while keeping the download response open.
++func (c *streamConn) CloseWrite() error {
++	if c.closed.Load() {
++		return net.ErrClosed
++	}
++	c.writeDeadline.stop()
++	return c.writer.Close()
++}
++
+ func (c *streamConn) Close() error {
+ 	c.closeOnce.Do(func() {
++		c.closed.Store(true)
+ 		c.breaker.localClosed.Store(true) // lx: SPEC 076 — before closing the reader
+ 		// lx: 050 — drop armed timers first so neither can fire on a closed conn.
+ 		c.writeDeadline.stop()
+@@ -672,6 +686,7 @@ type splitConn struct {
+ 	writer     *io.PipeWriter
+ 	serverAddr M.Socksaddr
+ 	closeOnce  sync.Once
++	closed     atomic.Bool
+ 	// lx: 050 — same unkillable-Write exposure as streamConn. The reader is
+ 	// late-bound (see dialStreamUp), so an expired read deadline must handle
+ 	// both the bound and the not-yet-bound case.
+@@ -746,8 +761,18 @@ func (c *splitConn) Read(b []byte) (int, error) {
+ }
+ func (c *splitConn) Write(b []byte) (int, error) { return c.writer.Write(b) }
+ 
++// CloseWrite ends the upload POST body while keeping the GET download stream open.
++func (c *splitConn) CloseWrite() error {
++	if c.closed.Load() {
++		return net.ErrClosed
++	}
++	c.writeDeadline.stop()
++	return c.writer.Close()
++}
++
+ func (c *splitConn) Close() error {
+ 	c.closeOnce.Do(func() {
++		c.closed.Store(true)
+ 		c.breaker.localClosed.Store(true) // lx: SPEC 076 — before closing the reader
+ 		// lx: 050 — drop armed timers before closing, as in streamConn.
+ 		c.writeDeadline.stop()
+diff --git a/transport/v2rayxhttp/halfclose_test.go b/transport/v2rayxhttp/halfclose_test.go
+new file mode 100644
+index 0000000..1d23d00
+--- /dev/null
++++ b/transport/v2rayxhttp/halfclose_test.go
+@@ -0,0 +1,270 @@
++package v2rayxhttp
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/common/tls"
++	"github.com/sagernet/sing-box/option"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++func TestStreamOneCloseWrite(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		h2   bool
++	}{
++		{name: "http1"},
++		{name: "http2", h2: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if tc.h2 && r.ProtoMajor != 2 {
++					t.Errorf("got HTTP/%d, want HTTP/2", r.ProtoMajor)
++				}
++				_ = http.NewResponseController(w).EnableFullDuplex()
++				w.WriteHeader(http.StatusOK)
++				if f, ok := w.(http.Flusher); ok {
++					f.Flush()
++				}
++				body, err := io.ReadAll(r.Body)
++				if err != nil {
++					t.Errorf("server ReadAll upload body: %v", err)
++					return
++				}
++				_, _ = w.Write(append([]byte("reply:"), body...))
++			})
++			ts := httptest.NewUnstartedServer(handler)
++			var tlsConfig tls.Config
++			if tc.h2 {
++				ts.EnableHTTP2 = true
++				ts.StartTLS()
++				var err error
++				tlsConfig, err = tls.NewClient(context.Background(), nil, "", option.OutboundTLSOptions{
++					Enabled:  true,
++					Insecure: true,
++					ALPN:     []string{"h2"},
++				})
++				if err != nil {
++					t.Fatal(err)
++				}
++			} else {
++				ts.Start()
++			}
++			t.Cleanup(ts.Close)
++
++			addr := ts.Listener.Addr().(*net.TCPAddr)
++			transport, err := NewClient(context.Background(), N.SystemDialer, M.SocksaddrFromNet(addr), option.V2RayXHTTPOptions{
++				Mode: modeStreamOne,
++				Path: "/xh/",
++			}, tlsConfig)
++			if err != nil {
++				t.Fatal(err)
++			}
++			client := transport.(*Client)
++			t.Cleanup(func() { _ = client.Close() })
++
++			conn, err := client.DialContext(context.Background())
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer func() { _ = conn.Close() }()
++
++			wc, ok := conn.(N.WriteCloser)
++			if !ok {
++				t.Fatalf("stream-one conn %T does not implement N.WriteCloser", conn)
++			}
++			// Arm a tight write deadline first to ensure CloseWrite stops it cleanly
++			// instead of breaking the download later.
++			if err := conn.SetWriteDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
++				t.Fatal(err)
++			}
++			payload := []byte("stream-one-upload")
++			if _, err := conn.Write(payload); err != nil {
++				t.Fatal(err)
++			}
++			if err := wc.CloseWrite(); err != nil {
++				t.Fatalf("CloseWrite: %v", err)
++			}
++			time.Sleep(60 * time.Millisecond)
++
++			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
++			got, err := io.ReadAll(conn)
++			if err != nil {
++				t.Fatalf("ReadAll after CloseWrite: %v (got=%q)", err, got)
++			}
++			want := append([]byte("reply:"), payload...)
++			if !bytes.Equal(got, want) {
++				t.Fatalf("reply = %q, want %q", got, want)
++			}
++		})
++	}
++}
++
++func TestStreamUpCloseWrite(t *testing.T) {
++	ts := newTestServer(t, option.V2RayXHTTPOptions{
++		Mode: modeStreamUp,
++		Path: "/xh",
++	})
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		srvConn := <-ts.handler.conns
++		defer func() { _ = srvConn.Close() }()
++		_ = srvConn.SetDeadline(time.Now().Add(3 * time.Second))
++		req, err := io.ReadAll(srvConn)
++		if err != nil {
++			t.Errorf("server ReadAll: %v", err)
++			return
++		}
++		if _, err := srvConn.Write(append([]byte("reply:"), req...)); err != nil {
++			t.Errorf("server Write: %v", err)
++		}
++	}()
++
++	tlsConfig, err := tls.NewClient(context.Background(), nil, "", option.OutboundTLSOptions{
++		Enabled:  true,
++		Insecure: true,
++		ALPN:     []string{"h2"},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	addr := ts.http.Listener.Addr().(*net.TCPAddr)
++	transport, err := NewClient(context.Background(), N.SystemDialer, M.SocksaddrFromNet(addr), option.V2RayXHTTPOptions{
++		Mode: modeStreamUp,
++		Path: "/xh",
++	}, tlsConfig)
++	if err != nil {
++		t.Fatal(err)
++	}
++	client := transport.(*Client)
++	t.Cleanup(func() { _ = client.Close() })
++
++	conn, err := client.DialContext(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = conn.Close() }()
++
++	wc, ok := conn.(N.WriteCloser)
++	if !ok {
++		t.Fatalf("stream-up conn %T does not implement N.WriteCloser", conn)
++	}
++	if err := conn.SetWriteDeadline(time.Now().Add(40 * time.Millisecond)); err != nil {
++		t.Fatal(err)
++	}
++	payload := append([]byte("stream-up-upload:"), bytes.Repeat([]byte("U"), 192<<10)...)
++	if _, err := conn.Write(payload); err != nil {
++		t.Fatal(err)
++	}
++	if err := wc.CloseWrite(); err != nil {
++		t.Fatalf("CloseWrite: %v", err)
++	}
++	// Post-CloseWrite SetWriteDeadline must not re-arm a zombie timer.
++	_ = conn.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
++	time.Sleep(60 * time.Millisecond)
++
++	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
++	got, err := io.ReadAll(conn)
++	if err != nil {
++		t.Fatalf("ReadAll after CloseWrite: %v (got=%d bytes)", err, len(got))
++	}
++	want := append([]byte("reply:"), payload...)
++	if !bytes.Equal(got, want) {
++		t.Fatalf("reply len = %d, want %d", len(got), len(want))
++	}
++	if _, err := conn.Write([]byte("after-closewrite")); !errors.Is(err, io.ErrClosedPipe) {
++		t.Fatalf("Write after CloseWrite err = %v, want io.ErrClosedPipe", err)
++	}
++	<-done
++}
++
++func TestStreamedCloseWriteAfterClose(t *testing.T) {
++	t.Run("stream-one", func(t *testing.T) {
++		ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			_ = http.NewResponseController(w).EnableFullDuplex()
++			w.WriteHeader(http.StatusOK)
++			_, _ = io.Copy(io.Discard, r.Body)
++		}))
++		ts.Start()
++		t.Cleanup(ts.Close)
++
++		addr := ts.Listener.Addr().(*net.TCPAddr)
++		transport, err := NewClient(context.Background(), N.SystemDialer, M.SocksaddrFromNet(addr), option.V2RayXHTTPOptions{
++			Mode: modeStreamOne,
++			Path: "/xh/",
++		}, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		client := transport.(*Client)
++		t.Cleanup(func() { _ = client.Close() })
++
++		conn, err := client.DialContext(context.Background())
++		if err != nil {
++			t.Fatal(err)
++		}
++		wc := conn.(N.WriteCloser)
++		_ = conn.Close()
++		if err := wc.CloseWrite(); !errors.Is(err, net.ErrClosed) {
++			t.Fatalf("CloseWrite after Close err = %v, want net.ErrClosed", err)
++		}
++	})
++
++	t.Run("stream-up", func(t *testing.T) {
++		ts := newTestServer(t, option.V2RayXHTTPOptions{
++			Mode: modeStreamUp,
++			Path: "/xh",
++		})
++		tlsConfig, err := tls.NewClient(context.Background(), nil, "", option.OutboundTLSOptions{
++			Enabled:  true,
++			Insecure: true,
++			ALPN:     []string{"h2"},
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		addr := ts.http.Listener.Addr().(*net.TCPAddr)
++		transport, err := NewClient(context.Background(), N.SystemDialer, M.SocksaddrFromNet(addr), option.V2RayXHTTPOptions{
++			Mode: modeStreamUp,
++			Path: "/xh",
++		}, tlsConfig)
++		if err != nil {
++			t.Fatal(err)
++		}
++		client := transport.(*Client)
++		t.Cleanup(func() { _ = client.Close() })
++
++		conn, err := client.DialContext(context.Background())
++		if err != nil {
++			t.Fatal(err)
++		}
++		wc := conn.(N.WriteCloser)
++		_ = conn.Close()
++		if err := wc.CloseWrite(); !errors.Is(err, net.ErrClosed) {
++			t.Fatalf("CloseWrite after Close err = %v, want net.ErrClosed", err)
++		}
++	})
++}
++
++func TestPacketUpDoesNotImplementCloseWrite(t *testing.T) {
++	server := newHTTP1Server(t)
++	client := newHTTP1TestClient(t, server, modePacketUp)
++	conn, err := client.DialContext(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = conn.Close() }()
++	if _, ok := conn.(N.WriteCloser); ok {
++		t.Fatalf("packet-up conn %T unexpectedly implements N.WriteCloser", conn)
++	}
++}

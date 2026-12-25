@@ -100,14 +100,18 @@ Note: `with_naive_outbound` is not included in any profile. Per umbrella ADR-003
 
 ## 8. Vendored Base, Patches, and Verification
 
-- `engine/third_party/fetch.sh` clones pinned `sing-box-lx` (`v1.14.9-lx.54`, `dc30a97840f0d3cf0887334927ad42ae5f942d10`, plus verified submodules) and downloads `sing-quic` (`v0.7.2-0.20261207120018-a512d1004402`) into git-ignored `engine/third_party/`, applying `engine/patches/*.patch`:
+- `engine/third_party/fetch.sh` clones pinned `sing-box-lx` (`v1.14.9-lx.54`, `dc30a97840f0d3cf0887334927ad42ae5f942d10`, plus verified submodules) and copies/downloads `sing-quic` (`v0.7.2-0.20261207120018-a512d1004402`) and `sing-vmess` (`v0.2.9-0.20261130040717-f97239c0f17e`) into git-ignored `engine/third_party/`, applying `engine/patches/*.patch`:
   - `sing-box-lx-0001-online-users-managers-awg-v2ray.patch` — online inbound/endpoint start & remove, `Scope.CloseChild`, string-keyed VLESS/Hysteria2 users, AWG peer management, `v2ray` server transport registry
   - `sing-box-lx-0100-xhttp-server.patch` — XHTTP server transport (`with_xhttp`, `stream-up`/`packet-up` only)
   - `sing-box-lx-0200-live-route-rules.patch` — `Router.ReplaceRules` atomic rule table swap
   - `sing-box-lx-0300-live-outbounds.patch` — `OutboundManager.StartOutbound` and `Remove`
   - `sing-box-lx-0400-manager-snapshots.patch` — lock-protected snapshots in `Inbounds()` and `Outbounds()`
+  - `sing-box-lx-0800-reality-halfclose.patch` — REALITY client/server `CloseWrite` half-close propagation (close-notify without tearing down the read half)
+  - `sing-box-lx-0810-route-halfclose-timeout.patch` — bounded half-close inactivity timeout and `WatchClose` session-teardown propagation in TCP relays
+  - `sing-box-lx-0820-xhttp-halfclose.patch` — XHTTP `streamConn` (`stream-one`) and `splitConn` (`stream-up`) `CloseWrite` support
   - `sing-quic-0001-hysteria2-users-and-sessions.patch` — Hysteria2 string-keyed users and `CloseUser`
-- **Existing tests (`engine/meshbox/`):** `box_test.go` (JSON config contract, `Box` lifecycle, `ParseOutbound`), `vless_test.go` (VLESS+Reality+Vision, concurrent user updates, `RawInboundSpec`), `hysteria2_test.go` (Hysteria2 QUIC/UDP kill, concurrent user updates), `awg_test.go` (basic AWG peer add/remove/replace and kill), `routing_test.go` (`ApplyRouting` live swap, rollback/leak, unauthenticated inbound session teardown), `xray_test.go` (`TestXrayVLESSReality`, plain and Vision against Xray in both directions on Linux), and `xray_xhttp_test.go` (`TestXrayXHTTP`, `stream-up` and `packet-up` against Xray in both directions on Linux).
+  - `sing-vmess-0002-vision-halfclose.patch` — `VisionConn.CloseWrite` propagation across padded and `directWrite` modes
+- **Existing tests (`engine/meshbox/`):** `box_test.go` (JSON config contract, `Box` lifecycle, `ParseOutbound`), `vless_test.go` (VLESS+Reality+Vision, concurrent user updates, `RawInboundSpec`), `hysteria2_test.go` (Hysteria2 QUIC/UDP kill, concurrent user updates), `awg_test.go` (basic AWG peer add/remove/replace and kill), `routing_test.go` (`ApplyRouting` live swap, rollback/leak, unauthenticated inbound session teardown), `halfclose_test.go` (half-close reply delivery, silence/hang bounded cleanup, `KillSessions`/`RemoveUser` teardown, Xray compat), `xray_test.go` (`TestXrayVLESSReality`, plain and Vision against Xray in both directions on Linux), `xray_xhttp_test.go` (`TestXrayXHTTP`, `stream-up` and `packet-up` against Xray in both directions on Linux), and `xray_xhttp_modes_test.go` (`TestXrayXHTTPModes`, mode matrix and XHTTP half-close behavior).
 - **Commands:** inside `engine/`, `make check`, `make test` (runs `TestVision*` separately with `-gcflags=all=-d=checkptr=0` under `-race`), `make test-profiles`, and `make test-xray` (runs `TestXray*` with `-race -gcflags=all=-d=checkptr=0` against the binary from `tools/fetch-xray.sh`). From the umbrella repository, `tools/agent-test engine ./meshbox/...` runs the package tests.
 
 ---

@@ -8,6 +8,7 @@ package meshbox_test
 // stream-one on the meshbox server and TCP half-close behavior.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -157,17 +158,9 @@ func startHalfCloseServer(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-// verifyClientHalfCloseUnsupported asserts that client-initiated TCP half-close
-// (CloseWrite) is not propagated by XHTTP: neither meshbox nor Xray v26.11.9
-// forwards upload EOF to the upstream while keeping the download stream open,
-// so the proxy closes the session quickly without returning the server's
-// EOF-triggered reply and without hanging until the deadline.
-func verifyClientHalfCloseUnsupported(t *testing.T, socks, target string) {
+func runClientHalfClose(t *testing.T, socks, target string, payload []byte) (got []byte, elapsed time.Duration, err error) {
 	t.Helper()
-	const (
-		deadlineBudget = 5 * time.Second
-		maxDuration    = 3 * time.Second
-	)
+	const deadlineBudget = 5 * time.Second
 	c, err := socks5Dial(socks, target)
 	if err != nil {
 		t.Fatalf("socks dial for half-close: %v", err)
@@ -179,7 +172,6 @@ func verifyClientHalfCloseUnsupported(t *testing.T, socks, target string) {
 		t.Fatalf("socks conn %T does not support CloseWrite", c)
 	}
 	_ = c.SetDeadline(time.Now().Add(deadlineBudget))
-	payload := []byte("half-close-payload")
 	if _, err := c.Write(payload); err != nil {
 		t.Fatalf("write payload: %v", err)
 	}
@@ -187,8 +179,34 @@ func verifyClientHalfCloseUnsupported(t *testing.T, socks, target string) {
 	if err := tc.CloseWrite(); err != nil {
 		t.Fatalf("CloseWrite: %v", err)
 	}
-	got, err := io.ReadAll(c)
-	elapsed := time.Since(start)
+	got, err = io.ReadAll(c)
+	return got, time.Since(start), err
+}
+
+// verifyClientHalfCloseDelivered asserts that client CloseWrite propagates
+// upload EOF to the target and delivers its EOF-triggered reply before EOF.
+func verifyClientHalfCloseDelivered(t *testing.T, socks, target string) {
+	t.Helper()
+	payload := []byte("half-close-payload")
+	got, elapsed, err := runClientHalfClose(t, socks, target, payload)
+	if err != nil {
+		t.Fatalf("read after CloseWrite failed in %v: %v (got=%q)", elapsed, err, got)
+	}
+	want := append([]byte("reply:"), payload...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("half-close reply = %q, want %q", got, want)
+	}
+	t.Logf("half-close delivered reply in %v", elapsed)
+}
+
+// verifyClientHalfCloseUnsupported asserts that client-initiated TCP half-close
+// (CloseWrite) closes the session quickly without returning an EOF-triggered
+// reply and without hanging until the deadline (expected for packet-up, where
+// upload EOF is inexpressible on the wire, and for Xray v26.11.9).
+func verifyClientHalfCloseUnsupported(t *testing.T, socks, target string) {
+	t.Helper()
+	const maxDuration = 3 * time.Second
+	got, elapsed, err := runClientHalfClose(t, socks, target, []byte("half-close-payload"))
 	var ne net.Error
 	if errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
 		t.Fatalf("half-close hung until deadline (%v): %v", elapsed, err)
@@ -197,7 +215,7 @@ func verifyClientHalfCloseUnsupported(t *testing.T, socks, target string) {
 		t.Fatalf("half-close teardown took %v (> %v), expected fast close without hanging (got=%q, err=%v)", elapsed, maxDuration, got, err)
 	}
 	if len(got) > 0 {
-		t.Fatalf("half-close unexpectedly received reply %q (err=%v); Xray parity expects no reply", got, err)
+		t.Fatalf("half-close unexpectedly received reply %q (err=%v); expected no reply", got, err)
 	}
 	t.Logf("half-close closed cleanly without reply in %v (err=%v)", elapsed, err)
 }
@@ -360,7 +378,11 @@ func TestXrayXHTTPModes(t *testing.T) {
 						t.Run(mode, func(t *testing.T) {
 							port, pub := startMeshboxXHTTPServer(t, tc.tlsMode, certPEM, keyPEM, sni, uuid, xhttpPath, mode)
 							_, socks := startClientBox(t, meshboxXHTTPClientOutbound(port, tc.tlsMode, certPEM, sni, pub, uuid, xhttpPath, mode, tc.alpn))
-							verifyClientHalfCloseUnsupported(t, socks, hcTarget)
+							if mode == "stream-up" {
+								verifyClientHalfCloseDelivered(t, socks, hcTarget)
+							} else {
+								verifyClientHalfCloseUnsupported(t, socks, hcTarget)
+							}
 						})
 					}
 				})

@@ -81,8 +81,8 @@ with `V2RayTransportSpec.Raw`. **Set an explicit mode for a meshbox REALITY serv
 
 | X capability | Meshbox status and path | Tests |
 |---|---|---|
-| H1/H2, `stream-up` and `packet-up` | **Implemented** both ways. `client.go`, `conn.go`, `server.go`, `server_session.go` (patch 0100). TCP server accepts HTTP/1.1 and prior-knowledge H2. REALITY selects H2. | H over REALITY, abrupt close and kill. Vendor reorder, limits and expiry tests |
-| `stream-one` and `auto` | **Partial**. Client auto selects stream-one for REALITY, packet-up otherwise. Server auto accepts only the two modes above. It rejects configured stream-one and sessionless uploads. X auto with REALITY and separate download selects stream-up. | Vendor, no H stream-one case |
+| H1/H2, `stream-up` and `packet-up` | **Implemented** both ways. `client.go`, `conn.go`, `server.go`, `server_session.go` (patch 0100). TCP server accepts HTTP/1.1 and prior-knowledge H2. REALITY selects H2. Client `stream-up` propagates `CloseWrite` (patch 0820); `packet-up` cannot express upload EOF on the wire and closes. | H over REALITY, abrupt close, kill, `xray_xhttp_modes_test.go`, `halfclose_test.go`. Vendor reorder, limits and expiry tests |
+| `stream-one` and `auto` | **Partial**. Client auto selects stream-one for REALITY, packet-up otherwise; client `stream-one` implements `CloseWrite` (patch 0820). Server auto accepts only the two modes above. It rejects configured stream-one and sessionless uploads. X auto with REALITY and separate download selects stream-up. | Vendor, `xray_xhttp_modes_test.go` |
 | H3 | **Partial**. TLS client with sole ALPN `h3` reaches `http3.go` via `http_version.go`. Server is TCP only and refuses packet serving. | Vendor `http3_test.go`, `packetup_http3_test.go` |
 | `xmux` | **Implemented** client pool. `xmux.go` controls concurrency, connection count, reuse, request count, lifetime and keepalive. Independent of Mux.Cool. | H uses defaults, vendor `xmux*_test.go` |
 | X-Padding | **Implemented**. `xpadding.go`, `meta.go`, `server.go` generate and check legacy Referer or configurable cookie/header/query/query-in-header padding, repeat-x or tokenish. | H sets client `x_padding_bytes` to `100-1000`. Vendor `TestXPaddingObfsPlacements` |
@@ -194,7 +194,7 @@ belongs in the embedding client under ADR-0023, outside this module.
 | 1 | Reassembly regression test. The lab saw 0/5 successes. — **covered** (`TestTLSFragmentReassemblyRegression`, 2026-12-25) | `common/tlsfragment`, `meshbox/helpers_test.go`, ADR-0002 lab | Replay the same ClientHello unsplit and split against single-record and reassembling readers. Assert intact peer bytes, record SNI visibility and delay before/after the separate fix. | M · emulator bias and timer noise |
 | 2 | Block detection fixture. A successful dial can still freeze. — **covered** (`TestBlockDetectionLoopbackFixture`, 2026-12-25) | `meshbox/local_handler_test.go`, patch 0500 | Pair a healthy echo with SNI rejection, stalled first byte and UDP loss. Require distinct observations and an inconclusive result if both controls fail. | M · outage misclassification |
 | 3 | REALITY SNI failover test. One allowed name may be filtered. — **covered** (`TestRealitySNIFailover`, 2026-12-25) | `meshbox/xray_test.go`, `vless_test.go`, patch 0600 | Block the first allowed name in the fixture, redial the second, reject an unlisted name and keep an existing stream alive. | S · shared destination may also be blocked |
-| 4 | XHTTP mode compatibility. REALITY auto can select a refused mode. — **covered** (`TestXrayXHTTPModes`, 2026-12-25) | `meshbox/xray_xhttp_test.go`, patch 0100 | Add local pairs for both explicit modes on H1/H2, verify REALITY auto refusal, and require stream-one success toward Xray only. | M · hangs on half-close |
+| 4 | XHTTP mode compatibility. REALITY auto can select a refused mode. — **covered** (`TestXrayXHTTPModes`, 2026-12-25) | `meshbox/xray_xhttp_modes_test.go`, patches 0100, 0820 | Add local pairs for both explicit modes on H1/H2, verify REALITY auto refusal, and check Xray half-close behavior. | M · stream-up half-close fixed on meshbox; packet-up/Xray close cleanly |
 | 5 | X-Padding coverage. Request shape may identify a tunnel. — **covered** (`TestXrayXPadding`, 2026-12-25) | `transport/v2rayxhttp/{xpadding,server}.go`, `meshbox/xray_xhttp_test.go` | Round-trip both methods at each placement, reject out-of-range lengths and compare first-request sizes. | M · random lengths and intermediary rewriting |
 | 6 | uTLS preset compatibility. ClientHello shape may matter even with a working SNI. — **covered** (`TestXrayUTLSFingerprints`, 2026-12-25) | `common/tls/utls_client.go`, `meshbox/xray_test.go` | Capture local handshakes for common presets, verify ALPN and transfer, check aliases and invalid names. | S · preset drift |
 | 7 | VLESS XUDP interop. UDP may need a TCP path. — **covered** (`TestXrayVLESSXUDP`, 2026-12-25) | `protocol/vless/outbound.go`, `V/{xudp,mux}.go`, `meshbox/xray_test.go` | Force XUDP with and without Vision, echo to two destinations, reconnect and check flow isolation and UDP/443 policy. | M · silent native UDP fallback |
@@ -204,9 +204,16 @@ Findings from the covering tests (2026-12-25, pinned Xray, loopback):
 
 - `edge`, `qq`, `ios`, `360` and `android` uTLS presets cannot complete REALITY, for an
   Xray client as well as for meshbox. Do not offer them for REALITY.
-- A client half-close loses the reply over XHTTP and over VLESS + REALITY on TCP, in Xray
-  as in meshbox. Keeping half-close there would put meshbox ahead of Xray; it needs a
-  change to the REALITY connection wrappers and XHTTP client streams.
+- A client half-close previously lost the reply over XHTTP and over VLESS + REALITY on
+  TCP in both Xray and meshbox. Meshbox now preserves half-close replies in
+  `meshbox <-> meshbox` over VLESS + REALITY/TCP (plain and `xtls-rprx-vision`, via
+  `sing-box-lx-0800`, `sing-box-lx-0810`, `sing-vmess-0002`, and `WatchClose` in
+  `meshbox/sessions.go`) and over XHTTP `stream-up` (plus client `stream-one`
+  `CloseWrite`, via `sing-box-lx-0820`), with bounded half-close inactivity lifetimes and
+  session kill/removal teardown verified by `TestHalfClose*` and `TestXrayXHTTPModes`.
+  XHTTP `packet-up` has no upload-EOF signal in its per-packet POST wire format and still
+  closes on `CloseWrite`; pinned Xray (`v26.11.9`) continues to drop half-close replies in
+  both directions across VLESS+REALITY/TCP and all XHTTP modes.
 
 ### P1 — recovery and transport diversity
 

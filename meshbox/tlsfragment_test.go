@@ -56,7 +56,7 @@ func buildTestClientHello(sni string, sniLastExt, withDummyCCS, withTrailing boo
 	var handshake bytes.Buffer
 	handshake.WriteByte(0x01) // ClientHello
 	hsLen := body.Len()
-	handshake.Write([]byte{byte(hsLen >> 16), byte(hsLen >> 8), byte(hsLen)})
+	handshake.Write([]byte{byte(hsLen >> 16), byte(hsLen >> 8), byte(hsLen)}) //nolint:gosec // test fixture value
 	handshake.Write(body.Bytes())
 
 	var out bytes.Buffer

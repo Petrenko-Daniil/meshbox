@@ -352,22 +352,25 @@ func TestHalfCloseDelivery(t *testing.T) {
 		})
 	})
 
-	t.Run("xhttp-stream-up", func(t *testing.T) {
-		cases := []halfCloseTransport{
-			{name: "h1-cleartext", xhttpMode: "stream-up", tlsMode: "none"},
-			{name: "h1-tls", xhttpMode: "stream-up", tlsMode: "tls", alpn: []string{"http/1.1"}},
-			{name: "h2-tls", xhttpMode: "stream-up", tlsMode: "tls", alpn: []string{"h2"}},
-			{name: "h2-reality", xhttpMode: "stream-up", tlsMode: "reality"},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				_, _, socks := startHalfCloseMeshboxPair(t, tc, certPEM, keyPEM)
-				verifyHalfCloseDelivered(t, socks, hcTarget, []byte("half-close-"+tc.name))
-				verifyHalfCloseDelivered(t, socks, hcTarget, nil)
-				verifyHalfCloseDelivered(t, socks, hcTarget, bytes.Repeat([]byte("X"), 128<<10))
-			})
-		}
-	})
+	for _, mode := range []string{"stream-up", "stream-one"} {
+		t.Run("xhttp-"+mode, func(t *testing.T) {
+			cases := []halfCloseTransport{
+				{name: "h1-cleartext", xhttpMode: mode, tlsMode: "none"},
+				{name: "h1-tls", xhttpMode: mode, tlsMode: "tls", alpn: []string{"http/1.1"}},
+				{name: "h2-tls", xhttpMode: mode, tlsMode: "tls", alpn: []string{"h2"}},
+				{name: "h2-reality", xhttpMode: mode, tlsMode: "reality"},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					_, _, socks := startHalfCloseMeshboxPair(t, tc, certPEM, keyPEM)
+					verifyHalfCloseDelivered(t, socks, hcTarget, []byte("half-close-"+tc.name))
+					verifyHalfCloseDelivered(t, socks, hcTarget, nil)
+					verifyHalfCloseDelivered(t, socks, hcTarget, bytes.Repeat([]byte("X"), 128<<10))
+					verifyHalfCloseZeroByteReply(t, socks)
+				})
+			}
+		})
+	}
 
 	// packet-up has no framing, FIN flag, or EOF sentinel in its wire format:
 	// each write is an independent POST <path>/<session>/<seq>, and empty
@@ -550,7 +553,7 @@ func startPartialHangTarget(t *testing.T) (addr string, stop func()) {
 	return ln.Addr().String(), stop
 }
 
-func startHalfCloseTargetAndServer(t *testing.T, flow string, useXHTTP bool) (*meshbox.Server, string, string) {
+func startHalfCloseTargetAndServer(t *testing.T, flow string, xhttpMode string) (*meshbox.Server, string, string) {
 	t.Helper()
 	hsHost, hsPort := startRealityCamouflage(t, hcSNI)
 	priv, pub := generateRealityKeys(t)
@@ -567,9 +570,9 @@ func startHalfCloseTargetAndServer(t *testing.T, flow string, useXHTTP bool) (*m
 		{Key: hcUserKey, UUID: hcUUID, Flow: flow},
 	})
 	var out map[string]any
-	if useXHTTP {
+	if xhttpMode != "" {
 		spec.Transport = &meshbox.V2RayTransportSpec{
-			Raw: []byte(fmt.Sprintf(`{"type":"xhttp","path":%q,"mode":"stream-up"}`, hcXHTTPPath)),
+			Raw: []byte(fmt.Sprintf(`{"type":"xhttp","path":%q,"mode":%q}`, hcXHTTPPath, xhttpMode)),
 		}
 	}
 	if err := srv.UpsertInbound(spec); err != nil {
@@ -580,8 +583,8 @@ func startHalfCloseTargetAndServer(t *testing.T, flow string, useXHTTP bool) (*m
 		t.Fatal(err)
 	}
 	waitTCPPort(t, port, "")
-	if useXHTTP {
-		out = xhttpClientOutbound(port, hcUUID, hcSNI, pub, hcXHTTPPath, "stream-up")
+	if xhttpMode != "" {
+		out = xhttpClientOutbound(port, hcUUID, hcSNI, pub, hcXHTTPPath, xhttpMode)
 	} else {
 		out = vlessClientOutbound(port, hcUUID, flow, hcSNI, pub)
 	}
@@ -591,20 +594,22 @@ func startHalfCloseTargetAndServer(t *testing.T, flow string, useXHTTP bool) (*m
 
 func TestHalfCloseKillSessionsAndRemoveUser(t *testing.T) {
 	cases := []struct {
-		name     string
-		flow     string
-		useXHTTP bool
+		name      string
+		flow      string
+		xhttpMode string
 	}{
 		{name: "reality-plain"},
 		{name: "reality-vision", flow: "xtls-rprx-vision"},
-		{name: "xhttp-stream-up", useXHTTP: true},
+		{name: "xhttp-stream-up", xhttpMode: "stream-up"},
+		{name: "xhttp-stream-one", xhttpMode: "stream-one"},
+		{name: "xhttp-auto-reality", xhttpMode: "auto"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, op := range []string{"KillSessions", "RemoveUser"} {
 				t.Run(op, func(t *testing.T) {
-					srv, inboundTag, socks := startHalfCloseTargetAndServer(t, tc.flow, tc.useXHTTP)
+					srv, inboundTag, socks := startHalfCloseTargetAndServer(t, tc.flow, tc.xhttpMode)
 					silentAddr, gotEOF, _ := startSilentTarget(t)
 
 					const siblingKey = "uid_sibling:d1"
@@ -689,16 +694,17 @@ func TestHalfCloseSilentAndHungPeerCleanup(t *testing.T) {
 	t.Cleanup(func() { route.SetHalfCloseTimeout(prev) })
 
 	for _, tc := range []struct {
-		name     string
-		flow     string
-		useXHTTP bool
+		name      string
+		flow      string
+		xhttpMode string
 	}{
 		{name: "reality-plain"},
 		{name: "reality-vision", flow: "xtls-rprx-vision"},
-		{name: "xhttp-stream-up", useXHTTP: true},
+		{name: "xhttp-stream-up", xhttpMode: "stream-up"},
+		{name: "xhttp-stream-one", xhttpMode: "stream-one"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, _, socks := startHalfCloseTargetAndServer(t, tc.flow, tc.useXHTTP)
+			srv, _, socks := startHalfCloseTargetAndServer(t, tc.flow, tc.xhttpMode)
 			echoAddr := startEchoTCP(t)
 
 			// Warm up the client/server pool (xmux defaults up to 3 connections)
@@ -885,7 +891,7 @@ func TestHalfCloseSilentAndHungPeerCleanup(t *testing.T) {
 				if !errors.Is(err, io.EOF) {
 					t.Fatalf("expected EOF after server closed, got %v", err)
 				}
-				if !tc.useXHTTP {
+				if tc.xhttpMode == "" {
 					// With trackedServerConn replaceable, REALITY keeps the open upload
 					// half alive briefly until the half-close inactivity timeout expires.
 					time.Sleep(50 * time.Millisecond)

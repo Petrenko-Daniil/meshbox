@@ -24,7 +24,7 @@ Interfaces:
 | Area | Status on `dev` |
 |---|---|
 | **VLESS + Reality + Vision** | Implemented and tested (`vless_test.go`, `xray_test.go`; requires `with_utls`, Xray tests `linux && with_utls`) |
-| **VLESS + XHTTP** | Server patch (`sing-box-lx-0100-xhttp-server.patch`, requires `with_xhttp`) supports `stream-up` and `packet-up` only; **`stream-one` and HTTP/3 are refused by the server**. Tested against pinned Xray in both directions (`xray_xhttp_test.go`; requires `linux && with_utls && with_xhttp`) |
+| **VLESS + XHTTP** | Server patches (`sing-box-lx-0100-xhttp-server.patch`, `sing-box-lx-0900-xhttp-stream-one-server.patch`, requires `with_xhttp`) support `stream-up`, `packet-up`, and `stream-one` (`mode: "auto"` with REALITY); **HTTP/3 is refused by the server**. Tested against pinned Xray in both directions (`xray_xhttp_test.go`, `xray_xhttp_modes_test.go`; requires `linux && with_utls && with_xhttp`) |
 | **Hysteria2** | Implemented and tested (`hysteria2_test.go`; requires `with_quic`) |
 | **Shadowsocks-2022, Trojan, AnyTLS, ShadowTLS, SSH (outbound)** | Registered unconditionally in `sing-box-lx` `include/registry.go`; no `meshbox` typed `InboundSpec` wrapper or integration tests yet |
 | **TUIC, MASQUE (outbound)** | Registered under `with_quic` (`client`, `server`, `full` profiles); no `meshbox` typed wrapper or integration tests yet |
@@ -81,7 +81,7 @@ Note: `with_naive_outbound` is not included in any profile. Per umbrella ADR-003
   4. Mark retired outbounds so in-flight routed connections cannot slip through, then close live sessions routed through outbounds listed in `Remove` (including sessions of unauthenticated inbounds).
   5. Remove the retired outbounds, retrying those still referenced by a group removed later in the same pass. An error here is returned after the new routing is already in effect.
 - **Session inspection and revocation:** `Sessions()` returns `map[string][]SessionInfo` (`ID`, `UserKey`, `Inbound`, `InboundType`, `Network`, `OpenedAt` — **no client IP storage**; `remote_addr_family` is not currently recorded). `KillSessions(userKey)` closes tracked TCP/UDP/flow sessions and Hysteria2 QUIC sessions (tested ≤ 2 s).
-- **XHTTP server:** `sing-box-lx-0100-xhttp-server.patch` serves `stream-up` and `packet-up` only; `stream-one` and HTTP/3 are refused.
+- **XHTTP server:** `sing-box-lx-0100-xhttp-server.patch` and `sing-box-lx-0900-xhttp-stream-one-server.patch` serve `stream-up`, `packet-up`, and `stream-one` (`auto` with REALITY); HTTP/3 is refused.
 
 ---
 
@@ -109,6 +109,7 @@ Note: `with_naive_outbound` is not included in any profile. Per umbrella ADR-003
   - `sing-box-lx-0800-reality-halfclose.patch` — REALITY client/server `CloseWrite` half-close propagation (close-notify without tearing down the read half)
   - `sing-box-lx-0810-route-halfclose-timeout.patch` — bounded half-close inactivity timeout and `WatchClose` session-teardown propagation in TCP relays
   - `sing-box-lx-0820-xhttp-halfclose.patch` — XHTTP `streamConn` (`stream-one`) and `splitConn` (`stream-up`) `CloseWrite` support
+  - `sing-box-lx-0900-xhttp-stream-one-server.patch` — XHTTP `stream-one` and REALITY `auto` server support with Xray-conformant mode matrix, bounded buffers, and stalled-body timeout
   - `sing-quic-0001-hysteria2-users-and-sessions.patch` — Hysteria2 string-keyed users and `CloseUser`
   - `sing-vmess-0002-vision-halfclose.patch` — `VisionConn.CloseWrite` propagation across padded and `directWrite` modes
 - **Existing tests (`engine/meshbox/`):** `box_test.go` (JSON config contract, `Box` lifecycle, `ParseOutbound`), `vless_test.go` (VLESS+Reality+Vision, concurrent user updates, `RawInboundSpec`), `hysteria2_test.go` (Hysteria2 QUIC/UDP kill, concurrent user updates), `awg_test.go` (basic AWG peer add/remove/replace and kill), `routing_test.go` (`ApplyRouting` live swap, rollback/leak, unauthenticated inbound session teardown), `halfclose_test.go` (half-close reply delivery, silence/hang bounded cleanup, `KillSessions`/`RemoveUser` teardown, Xray compat), `xray_test.go` (`TestXrayVLESSReality`, plain and Vision against Xray in both directions on Linux), `xray_xhttp_test.go` (`TestXrayXHTTP`, `stream-up` and `packet-up` against Xray in both directions on Linux), and `xray_xhttp_modes_test.go` (`TestXrayXHTTPModes`, mode matrix and XHTTP half-close behavior).

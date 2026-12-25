@@ -4,8 +4,8 @@ package meshbox_test
 
 // Loopback interoperability and conformance tests for XHTTP transport modes
 // (stream-up, packet-up, stream-one, and auto) across meshbox <-> meshbox and
-// meshbox <-> Xray (v26.11.9) in both directions, including fast rejection of
-// stream-one on the meshbox server and TCP half-close behavior.
+// meshbox <-> Xray (v26.11.9) in both directions, including Xray-conformant
+// mode acceptance/rejection matrices and TCP half-close behavior.
 
 import (
 	"bytes"
@@ -220,13 +220,31 @@ func verifyClientHalfCloseUnsupported(t *testing.T, socks, target string) {
 	t.Logf("half-close closed cleanly without reply in %v (err=%v)", elapsed, err)
 }
 
+func verifyAcceptedEcho(t *testing.T, socks, target string) {
+	t.Helper()
+	c, err := socks5Dial(socks, target)
+	if err != nil {
+		t.Fatalf("expected connection to succeed, dial failed: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := echoRoundTrip(c); err != nil {
+		t.Fatalf("expected connection to succeed, echo failed: %v", err)
+	}
+}
+
 func verifyRejectedDialFast(t *testing.T, socks, target string, maxDuration time.Duration) {
 	t.Helper()
+	const dialBudget = 2 * time.Second
 	start := time.Now()
 	c, err := socks5Dial(socks, target)
 	if err == nil {
-		_ = c.SetDeadline(time.Now().Add(maxDuration))
-		err = echoRoundTrip(c)
+		_ = c.SetDeadline(time.Now().Add(dialBudget))
+		msg := []byte("meshbox-ping")
+		if _, err = c.Write(msg); err == nil {
+			got := make([]byte, len(msg))
+			_, err = io.ReadFull(c, got)
+		}
 		_ = c.Close()
 	}
 	elapsed := time.Since(start)
@@ -237,6 +255,21 @@ func verifyRejectedDialFast(t *testing.T, socks, target string, maxDuration time
 		t.Fatalf("rejection took %v (> %v), expected fast failure without hanging: %v", elapsed, maxDuration, err)
 	}
 	t.Logf("rejected cleanly in %v: %v", elapsed, err)
+}
+
+func modeMatrixExpectation(serverMode, clientMode string) bool {
+	switch serverMode {
+	case "", "auto":
+		return true
+	case "stream-one":
+		return clientMode == "stream-one" || clientMode == "auto"
+	case "stream-up":
+		return clientMode == "stream-up" || clientMode == "stream-one" || clientMode == "auto"
+	case "packet-up":
+		return clientMode == "packet-up"
+	default:
+		return false
+	}
 }
 
 func TestXrayXHTTPModes(t *testing.T) {
@@ -253,15 +286,16 @@ func TestXrayXHTTPModes(t *testing.T) {
 			name    string
 			tlsMode string
 			alpn    []string
+			modes   []string
 		}{
-			{name: "h1-cleartext", tlsMode: "none"},
-			{name: "h1-tls", tlsMode: "tls", alpn: []string{"http/1.1"}},
-			{name: "h2-tls", tlsMode: "tls", alpn: []string{"h2"}},
-			{name: "h2-reality", tlsMode: "reality"},
+			{name: "h1-cleartext", tlsMode: "none", modes: []string{"stream-up", "packet-up", "stream-one"}},
+			{name: "h1-tls", tlsMode: "tls", alpn: []string{"http/1.1"}, modes: []string{"stream-up", "packet-up", "stream-one"}},
+			{name: "h2-tls", tlsMode: "tls", alpn: []string{"h2"}, modes: []string{"stream-up", "packet-up", "stream-one"}},
+			{name: "h2-reality", tlsMode: "reality", modes: []string{"stream-up", "packet-up", "stream-one", "auto"}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				for _, mode := range []string{"stream-up", "packet-up"} {
+				for _, mode := range tc.modes {
 					t.Run(mode, func(t *testing.T) {
 						port, pub := startMeshboxXHTTPServer(t, tc.tlsMode, certPEM, keyPEM, sni, uuid, xhttpPath, mode)
 						_, socks := startClientBox(t, meshboxXHTTPClientOutbound(port, tc.tlsMode, certPEM, sni, pub, uuid, xhttpPath, mode, tc.alpn))
@@ -275,40 +309,48 @@ func TestXrayXHTTPModes(t *testing.T) {
 
 	t.Run("meshbox-client-to-xray-server", func(t *testing.T) {
 		camo := startRealityCamouflageServer(t, sni)
-		port := freeTCPPort(t)
-		pub := startXrayServer(t, bin, uuid, sni, camo, []xrayInbound{
-			{port: port, xhttpPath: xhttpPath},
-		})
-		for _, mode := range []string{"stream-up", "packet-up", "stream-one", "auto"} {
-			t.Run(mode, func(t *testing.T) {
-				_, socks := startClientBox(t, xhttpClientOutbound(port, uuid, sni, pub, xhttpPath, mode))
-				echo := newCountingEcho(t)
-				checkEchoTransfers(t, socks, echo)
+		for _, srvMode := range []string{"auto", "stream-one"} {
+			t.Run("server-"+srvMode, func(t *testing.T) {
+				port := freeTCPPort(t)
+				pub := startXrayServer(t, bin, uuid, sni, camo, []xrayInbound{
+					{port: port, xhttpPath: xhttpPath, xhttpMode: srvMode},
+				})
+				cliModes := []string{"stream-up", "packet-up", "stream-one", "auto"}
+				if srvMode == "stream-one" {
+					cliModes = []string{"stream-one", "auto"}
+				}
+				for _, mode := range cliModes {
+					t.Run(mode, func(t *testing.T) {
+						_, socks := startClientBox(t, xhttpClientOutbound(port, uuid, sni, pub, xhttpPath, mode))
+						echo := newCountingEcho(t)
+						checkEchoTransfers(t, socks, echo)
+					})
+				}
 			})
 		}
 	})
 
 	t.Run("xray-client-to-meshbox-server", func(t *testing.T) {
-		port, pub := startMeshboxXHTTPServer(t, "reality", certPEM, keyPEM, sni, uuid, xhttpPath, "")
-		echo := newCountingEcho(t)
-		for _, mode := range []string{"stream-up", "packet-up"} {
-			t.Run(mode, func(t *testing.T) {
-				x := startXrayClient(t, bin, xrayVLESSRealityOutbound(port, uuid, "", sni, pub, xhttpPath, mode))
-				checkEchoTransfers(t, x.socks, echo)
+		for _, srvMode := range []string{"auto", "stream-one"} {
+			t.Run("server-"+srvMode, func(t *testing.T) {
+				port, pub := startMeshboxXHTTPServer(t, "reality", certPEM, keyPEM, sni, uuid, xhttpPath, srvMode)
+				echo := newCountingEcho(t)
+				cliModes := []string{"stream-up", "packet-up", "stream-one", "auto"}
+				if srvMode == "stream-one" {
+					cliModes = []string{"stream-one", "auto"}
+				}
+				for _, mode := range cliModes {
+					t.Run(mode, func(t *testing.T) {
+						x := startXrayClient(t, bin, xrayVLESSRealityOutbound(port, uuid, "", sni, pub, xhttpPath, mode))
+						checkEchoTransfers(t, x.socks, echo)
+					})
+				}
 			})
 		}
 	})
 
-	t.Run("meshbox-server-rejects-stream-one", func(t *testing.T) {
-		t.Run("config-rejected", func(t *testing.T) {
-			raw, err := json.Marshal(map[string]any{
-				"type": "xhttp",
-				"path": xhttpPath,
-				"mode": "stream-one",
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
+	t.Run("mode-matrix", func(t *testing.T) {
+		t.Run("config", func(t *testing.T) {
 			hsHost, hsPort := startRealityCamouflage(t, sni)
 			priv, _ := generateRealityKeys(t)
 			srv, err := meshbox.NewServer(meshbox.ServerConfig{LogLevel: "error"})
@@ -319,44 +361,104 @@ func TestXrayXHTTPModes(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = srv.Close() })
-			spec := vlessRealitySpec("xhttp-stream-one-invalid", hsHost, hsPort, sni, priv, []meshbox.User{
+
+			validRaw, err := json.Marshal(map[string]any{
+				"type": "xhttp",
+				"path": xhttpPath,
+				"mode": "stream-one",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := vlessRealitySpec("xhttp-stream-one-valid", hsHost, hsPort, sni, priv, []meshbox.User{
 				{Key: "uid_1:d1", UUID: uuid},
 			})
-			spec.Transport = &meshbox.V2RayTransportSpec{Raw: raw}
-			err = srv.UpsertInbound(spec)
-			if err == nil {
-				t.Fatal("expected UpsertInbound with server mode stream-one to fail")
+			spec.Transport = &meshbox.V2RayTransportSpec{Raw: validRaw}
+			if err := srv.UpsertInbound(spec); err != nil {
+				t.Fatalf("expected UpsertInbound with server mode stream-one to succeed: %v", err)
 			}
-			if !strings.Contains(err.Error(), "stream-one") {
-				t.Fatalf("unexpected error for server mode stream-one: %v", err)
+
+			badRaw, err := json.Marshal(map[string]any{
+				"type": "xhttp",
+				"path": xhttpPath,
+				"mode": "invalid-mode",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			badSpec := vlessRealitySpec("xhttp-invalid-mode", hsHost, hsPort, sni, priv, []meshbox.User{
+				{Key: "uid_1:d1", UUID: uuid},
+			})
+			badSpec.Transport = &meshbox.V2RayTransportSpec{Raw: badRaw}
+			err = srv.UpsertInbound(badSpec)
+			if err == nil {
+				t.Fatal("expected UpsertInbound with unknown mode to fail")
+			}
+			if !strings.Contains(err.Error(), "unknown mode") {
+				t.Fatalf("unexpected error for unknown mode: %v", err)
 			}
 		})
 
-		port, pub := startMeshboxXHTTPServer(t, "reality", certPEM, keyPEM, sni, uuid, xhttpPath, "auto")
 		echo := startEchoTCP(t)
-		const rejectBudget = 5 * time.Second
+		const rejectBudget = 3 * time.Second
+		serverModes := []string{"auto", "stream-one", "stream-up", "packet-up"}
+		clientModes := []string{"auto", "stream-one", "stream-up", "packet-up"}
 
-		for _, mode := range []string{"stream-one", "auto"} {
-			t.Run("meshbox-client-"+mode, func(t *testing.T) {
-				_, socks := startClientBox(t, xhttpClientOutbound(port, uuid, sni, pub, xhttpPath, mode))
-				verifyRejectedDialFast(t, socks, echo, rejectBudget)
-			})
-			t.Run("xray-client-"+mode, func(t *testing.T) {
-				x := startXrayClient(t, bin, xrayVLESSRealityOutbound(port, uuid, "", sni, pub, xhttpPath, mode))
-				verifyRejectedDialFast(t, x.socks, echo, rejectBudget)
-			})
-		}
-
-		// Server must remain healthy for explicit modes after rejecting stream-one/auto.
-		t.Run("explicit-mode-still-works", func(t *testing.T) {
-			_, socks := startClientBox(t, xhttpClientOutbound(port, uuid, sni, pub, xhttpPath, "stream-up"))
-			c, err := socks5Dial(socks, echo)
-			if err != nil {
-				t.Fatalf("dial after stream-one rejections: %v", err)
+		t.Run("xray-to-xray", func(t *testing.T) {
+			camo := startRealityCamouflageServer(t, sni)
+			for _, srvMode := range serverModes {
+				t.Run("server-"+srvMode, func(t *testing.T) {
+					port := freeTCPPort(t)
+					pub := startXrayServer(t, bin, uuid, sni, camo, []xrayInbound{
+						{port: port, xhttpPath: xhttpPath, xhttpMode: srvMode},
+					})
+					for _, cliMode := range clientModes {
+						t.Run("client-"+cliMode, func(t *testing.T) {
+							x := startXrayClient(t, bin, xrayVLESSRealityOutbound(port, uuid, "", sni, pub, xhttpPath, cliMode))
+							if modeMatrixExpectation(srvMode, cliMode) {
+								verifyAcceptedEcho(t, x.socks, echo)
+							} else {
+								verifyRejectedDialFast(t, x.socks, echo, rejectBudget)
+							}
+						})
+					}
+				})
 			}
-			defer func() { _ = c.Close() }()
-			if err := echoRoundTrip(c); err != nil {
-				t.Fatalf("echo after stream-one rejections: %v", err)
+		})
+
+		t.Run("meshbox-server", func(t *testing.T) {
+			for _, srvMode := range serverModes {
+				t.Run("server-"+srvMode, func(t *testing.T) {
+					port, pub := startMeshboxXHTTPServer(t, "reality", certPEM, keyPEM, sni, uuid, xhttpPath, srvMode)
+					for _, cliMode := range clientModes {
+						wantOK := modeMatrixExpectation(srvMode, cliMode)
+						t.Run("meshbox-client-"+cliMode, func(t *testing.T) {
+							_, socks := startClientBox(t, xhttpClientOutbound(port, uuid, sni, pub, xhttpPath, cliMode))
+							if wantOK {
+								verifyAcceptedEcho(t, socks, echo)
+							} else {
+								verifyRejectedDialFast(t, socks, echo, rejectBudget)
+							}
+						})
+						t.Run("xray-client-"+cliMode, func(t *testing.T) {
+							x := startXrayClient(t, bin, xrayVLESSRealityOutbound(port, uuid, "", sni, pub, xhttpPath, cliMode))
+							if wantOK {
+								verifyAcceptedEcho(t, x.socks, echo)
+							} else {
+								verifyRejectedDialFast(t, x.socks, echo, rejectBudget)
+							}
+						})
+					}
+					// Server must remain healthy for a matching mode after rejecting mismatches.
+					verifyMode := srvMode
+					if verifyMode == "auto" {
+						verifyMode = "stream-one"
+					}
+					t.Run("healthy-after-rejections", func(t *testing.T) {
+						_, socks := startClientBox(t, xhttpClientOutbound(port, uuid, sni, pub, xhttpPath, verifyMode))
+						verifyAcceptedEcho(t, socks, echo)
+					})
+				})
 			}
 		})
 	})
@@ -369,19 +471,20 @@ func TestXrayXHTTPModes(t *testing.T) {
 				name    string
 				tlsMode string
 				alpn    []string
+				modes   []string
 			}{
-				{name: "h1-tls", tlsMode: "tls", alpn: []string{"http/1.1"}},
-				{name: "h2-reality", tlsMode: "reality"},
+				{name: "h1-tls", tlsMode: "tls", alpn: []string{"http/1.1"}, modes: []string{"stream-up", "packet-up", "stream-one"}},
+				{name: "h2-reality", tlsMode: "reality", modes: []string{"stream-up", "packet-up", "stream-one", "auto"}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					for _, mode := range []string{"stream-up", "packet-up"} {
+					for _, mode := range tc.modes {
 						t.Run(mode, func(t *testing.T) {
 							port, pub := startMeshboxXHTTPServer(t, tc.tlsMode, certPEM, keyPEM, sni, uuid, xhttpPath, mode)
 							_, socks := startClientBox(t, meshboxXHTTPClientOutbound(port, tc.tlsMode, certPEM, sni, pub, uuid, xhttpPath, mode, tc.alpn))
-							if mode == "stream-up" {
-								verifyClientHalfCloseDelivered(t, socks, hcTarget)
-							} else {
+							if mode == "packet-up" {
 								verifyClientHalfCloseUnsupported(t, socks, hcTarget)
+							} else {
+								verifyClientHalfCloseDelivered(t, socks, hcTarget)
 							}
 						})
 					}
@@ -405,7 +508,7 @@ func TestXrayXHTTPModes(t *testing.T) {
 
 		t.Run("xray-client-to-meshbox-server", func(t *testing.T) {
 			port, pub := startMeshboxXHTTPServer(t, "reality", certPEM, keyPEM, sni, uuid, xhttpPath, "")
-			for _, mode := range []string{"stream-up", "packet-up"} {
+			for _, mode := range []string{"stream-up", "packet-up", "stream-one", "auto"} {
 				t.Run(mode, func(t *testing.T) {
 					x := startXrayClient(t, bin, xrayVLESSRealityOutbound(port, uuid, "", sni, pub, xhttpPath, mode))
 					verifyClientHalfCloseUnsupported(t, x.socks, hcTarget)

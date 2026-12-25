@@ -193,12 +193,20 @@ belongs in the embedding client under ADR-0023, outside this module.
 |---|---|---|---|---|
 | 1 | Reassembly regression test. The lab saw 0/5 successes. | `common/tlsfragment`, `meshbox/helpers_test.go`, ADR-0002 lab | Replay the same ClientHello unsplit and split against single-record and reassembling readers. Assert intact peer bytes, record SNI visibility and delay before/after the separate fix. | M · emulator bias and timer noise |
 | 2 | Block detection fixture. A successful dial can still freeze. | `meshbox/local_handler_test.go`, patch 0500 | Pair a healthy echo with SNI rejection, stalled first byte and UDP loss. Require distinct observations and an inconclusive result if both controls fail. | M · outage misclassification |
-| 3 | REALITY SNI failover test. One allowed name may be filtered. | `meshbox/xray_test.go`, `vless_test.go`, patch 0600 | Block the first allowed name in the fixture, redial the second, reject an unlisted name and keep an existing stream alive. | S · shared destination may also be blocked |
-| 4 | XHTTP mode compatibility. REALITY auto can select a refused mode. | `meshbox/xray_xhttp_test.go`, patch 0100 | Add local pairs for both explicit modes on H1/H2, verify REALITY auto refusal, and require stream-one success toward Xray only. | M · hangs on half-close |
+| 3 | REALITY SNI failover test. One allowed name may be filtered. — **covered** (`TestRealitySNIFailover`, 2026-12-25) | `meshbox/xray_test.go`, `vless_test.go`, patch 0600 | Block the first allowed name in the fixture, redial the second, reject an unlisted name and keep an existing stream alive. | S · shared destination may also be blocked |
+| 4 | XHTTP mode compatibility. REALITY auto can select a refused mode. — **covered** (`TestXrayXHTTPModes`, 2026-12-25) | `meshbox/xray_xhttp_test.go`, patch 0100 | Add local pairs for both explicit modes on H1/H2, verify REALITY auto refusal, and require stream-one success toward Xray only. | M · hangs on half-close |
 | 5 | X-Padding coverage. Request shape may identify a tunnel. — **covered** (`TestXrayXPadding`, 2026-12-25) | `transport/v2rayxhttp/{xpadding,server}.go`, `meshbox/xray_xhttp_test.go` | Round-trip both methods at each placement, reject out-of-range lengths and compare first-request sizes. | M · random lengths and intermediary rewriting |
-| 6 | uTLS preset compatibility. ClientHello shape may matter even with a working SNI. | `common/tls/utls_client.go`, `meshbox/xray_test.go` | Capture local handshakes for common presets, verify ALPN and transfer, check aliases and invalid names. | S · preset drift |
+| 6 | uTLS preset compatibility. ClientHello shape may matter even with a working SNI. — **covered** (`TestXrayUTLSFingerprints`, 2026-12-25) | `common/tls/utls_client.go`, `meshbox/xray_test.go` | Capture local handshakes for common presets, verify ALPN and transfer, check aliases and invalid names. | S · preset drift |
 | 7 | VLESS XUDP interop. UDP may need a TCP path. — **covered** (`TestXrayVLESSXUDP`, 2026-12-25) | `protocol/vless/outbound.go`, `V/{xudp,mux}.go`, `meshbox/xray_test.go` | Force XUDP with and without Vision, echo to two destinations, reconnect and check flow isolation and UDP/443 policy. | M · silent native UDP fallback |
 | 8 | Hysteria2 Salamander interop. A UDP alternative may survive selective filtering. — **covered** (`TestXrayHysteria2Salamander`, 2026-12-25) | `Q/hysteria2`, `meshbox/hysteria2_test.go` | Compare plain and obfuscated TCP/UDP echo with Xray's UDP mask, reject mismatched settings and check session kill. | M · incompatible framing or blanket UDP loss |
+
+Findings from the covering tests (2026-12-25, pinned Xray, loopback):
+
+- `edge`, `qq`, `ios`, `360` and `android` uTLS presets cannot complete REALITY, for an
+  Xray client as well as for meshbox. Do not offer them for REALITY.
+- A client half-close loses the reply over XHTTP and over VLESS + REALITY on TCP, in Xray
+  as in meshbox. Keeping half-close there would put meshbox ahead of Xray; it needs a
+  change to the REALITY connection wrappers and XHTTP client streams.
 
 ### P1 — recovery and transport diversity
 

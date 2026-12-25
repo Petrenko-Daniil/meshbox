@@ -1,0 +1,17 @@
+diff --git a/common/tlsfragment/conn.go b/common/tlsfragment/conn.go
+index 681fd4b..4c3679a 100644
+--- a/common/tlsfragment/conn.go
++++ b/common/tlsfragment/conn.go
+@@ -184,12 +184,6 @@ func (c *Conn) writeClientHello(b []byte, prefixLen int, serverName *MyServerNam
+ 			return err
+ 		}
+ 	}
+-	if c.tcpConn != nil {
+-		err := c.tcpConn.SetNoDelay(false)
+-		if err != nil {
+-			return err
+-		}
+-	}
+ 	return nil
+ }
+ 

@@ -1,0 +1,1093 @@
+diff --git a/transport/v2rayxhttp/server.go b/transport/v2rayxhttp/server.go
+--- a/transport/v2rayxhttp/server.go
++++ b/transport/v2rayxhttp/server.go
+@@ -29,16 +29,19 @@ package v2rayxhttp
+ import (
+ 	"context"
+ 	"encoding/base64"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	stdlog "log"
+ 	"net"
+ 	"net/http"
++	"net/netip"
+ 	"net/url"
+ 	"os"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -82,6 +85,9 @@ var (
+ 	// zero active streams (matching Xray's 300s idle connection timeout) without
+ 	// cutting long-lived active streams.
+ 	defaultServerIdleTimeout = 300 * time.Second
++	// defaultServerMaxGlobalBufferedBytes bounds total buffered and in-flight
++	// upload bytes across all sessions on one Server.
++	defaultServerMaxGlobalBufferedBytes = 64 << 20
+ 	// writeFinishGrace is how long a finished download waits for an
+ 	// in-flight Write before forcing it out with a write deadline.
+ 	writeFinishGrace = 2 * time.Second
+@@ -91,9 +97,10 @@ var (
+ )
+ 
+ var (
+-	errSessionClosed   = E.New("v2ray-xhttp: session closed")
+-	errTooManySessions = E.New("v2ray-xhttp: too many sessions")
+-	errServerClosed    = E.New("v2ray-xhttp: server closed")
++	errSessionClosed        = E.New("v2ray-xhttp: session closed")
++	errTooManySessions      = E.New("v2ray-xhttp: too many sessions")
++	errTooManyBufferedBytes = E.New("v2ray-xhttp: too many buffered bytes")
++	errServerClosed         = E.New("v2ray-xhttp: server closed")
+ )
+ 
+ var _ adapter.V2RayServerTransport = (*Server)(nil)
+@@ -106,27 +113,30 @@ type Server struct {
+ 	handler    adapter.V2RayServerTransportHandler
+ 	httpServer *http.Server
+ 
+-	host                string
+-	path                string
+-	mode                string
+-	meta                metaConfig
+-	paddingRange        intRange
+-	noSSEHeader         bool
+-	maxEachPost         int
+-	maxBufferedPosts    int
+-	streamUpServerSecs  intRange
+-	maxSessions         int
+-	maxBufferedBytes    int
+-	sessionTimeout      time.Duration
+-	preHandshakeTimeout time.Duration
+-
+-	access            sync.Mutex
+-	sessions          map[string]*serverSession
+-	streamOneSessions map[*serverSession]struct{}
+-	preHandshakeCount int
+-	closed            bool
+-	done              chan struct{}
+-	janitorOnce       sync.Once
++	host                   string
++	path                   string
++	mode                   string
++	meta                   metaConfig
++	paddingRange           intRange
++	noSSEHeader            bool
++	maxEachPost            int
++	maxBufferedPosts       int
++	streamUpServerSecs     intRange
++	maxSessions            int
++	maxBufferedBytes       int
++	maxGlobalBufferedBytes int
++	sessionTimeout         time.Duration
++	preHandshakeTimeout    time.Duration
++
++	access               sync.Mutex
++	sessions             map[string]*serverSession
++	streamOneSessions    map[*serverSession]struct{}
++	preHandshakeCount    int
++	preHandshakeBySource map[string]int
++	globalBufferedBytes  atomic.Int64
++	closed               bool
++	done                 chan struct{}
++	janitorOnce          sync.Once
+ }
+ 
+ // NewServer builds an XHTTP server transport from the same option set as the
+@@ -179,25 +189,26 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
+ 		path = "/" + path
+ 	}
+ 	s := &Server{
+-		ctx:                ctx,
+-		logger:             logger,
+-		tlsConfig:          tlsConfig,
+-		handler:            handler,
+-		host:               options.Host,
+-		path:               normalizedBasePath(path, &meta),
+-		mode:               mode,
+-		meta:               meta,
+-		paddingRange:       paddingRange,
+-		noSSEHeader:        options.NoSSEHeader,
+-		maxEachPost:        meta.scMaxEachPostBytes.max,
+-		maxBufferedPosts:   int(options.ScMaxBufferedPosts),
+-		streamUpServerSecs: streamUpServerSecs,
+-		maxSessions:        options.ServerMaxSessions,
+-		maxBufferedBytes:   options.ServerMaxBufferedBytes,
+-		sessionTimeout:     time.Duration(options.ServerSessionTimeout),
+-		sessions:           make(map[string]*serverSession),
+-		streamOneSessions:  make(map[*serverSession]struct{}),
+-		done:               make(chan struct{}),
++		ctx:                  ctx,
++		logger:               logger,
++		tlsConfig:            tlsConfig,
++		handler:              handler,
++		host:                 options.Host,
++		path:                 normalizedBasePath(path, &meta),
++		mode:                 mode,
++		meta:                 meta,
++		paddingRange:         paddingRange,
++		noSSEHeader:          options.NoSSEHeader,
++		maxEachPost:          meta.scMaxEachPostBytes.max,
++		maxBufferedPosts:     int(options.ScMaxBufferedPosts),
++		streamUpServerSecs:   streamUpServerSecs,
++		maxSessions:          options.ServerMaxSessions,
++		maxBufferedBytes:     options.ServerMaxBufferedBytes,
++		sessionTimeout:       time.Duration(options.ServerSessionTimeout),
++		sessions:             make(map[string]*serverSession),
++		streamOneSessions:    make(map[*serverSession]struct{}),
++		preHandshakeBySource: make(map[string]int),
++		done:                 make(chan struct{}),
+ 	}
+ 	if s.maxEachPost <= 0 {
+ 		s.maxEachPost = 1000000
+@@ -214,6 +225,7 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
+ 	if s.maxBufferedBytes < s.maxEachPost {
+ 		s.maxBufferedBytes = s.maxEachPost
+ 	}
++	s.maxGlobalBufferedBytes = max(defaultServerMaxGlobalBufferedBytes, s.maxBufferedBytes)
+ 	if s.sessionTimeout <= 0 {
+ 		s.sessionTimeout = defaultServerSessionTimeout
+ 	}
+@@ -314,26 +326,108 @@ func (s *Server) maxPreHandshakeSessions() int {
+ 	return max(4, s.maxSessions/4)
+ }
+ 
++func (s *Server) maxPreHandshakePerSource() int {
++	limit := s.maxPreHandshakeSessions()
++	if limit <= 1 {
++		return limit
++	}
++	return min(limit, max(2, limit/4))
++}
++
++func sourceKey(remoteAddr string) string {
++	if remoteAddr == "" {
++		return ""
++	}
++	host := remoteAddr
++	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
++		host = h
++	}
++	if addr, err := netip.ParseAddr(host); err == nil {
++		return addr.Unmap().String()
++	}
++	return host
++}
++
++func (s *Server) tryReserveGlobalBytes(n int) bool {
++	if s == nil || n <= 0 {
++		return true
++	}
++	limit := int64(s.maxGlobalBufferedBytes)
++	for {
++		cur := s.globalBufferedBytes.Load()
++		if cur+int64(n) > limit {
++			return false
++		}
++		if s.globalBufferedBytes.CompareAndSwap(cur, cur+int64(n)) {
++			return true
++		}
++	}
++}
++
++func (s *Server) addGlobalBytes(n int) {
++	if s == nil || n <= 0 {
++		return
++	}
++	s.globalBufferedBytes.Add(int64(n))
++}
++
++func (s *Server) releaseGlobalBytes(n int) {
++	if s == nil || n <= 0 {
++		return
++	}
++	s.globalBufferedBytes.Add(-int64(n))
++}
++
++func (s *Server) releasePreHandshakeSourceLocked(source string) {
++	if source == "" {
++		return
++	}
++	if n := s.preHandshakeBySource[source]; n <= 1 {
++		delete(s.preHandshakeBySource, source)
++	} else {
++		s.preHandshakeBySource[source] = n - 1
++	}
++}
++
+ func (s *Server) upsertSession(id string) (*serverSession, error) {
++	session, _, err := s.upsertSessionForSource(id, "")
++	return session, err
++}
++
++func (s *Server) upsertSessionForSource(id, source string) (*serverSession, bool, error) {
+ 	s.access.Lock()
+ 	defer s.access.Unlock()
+ 	if s.closed {
+-		return nil, errServerClosed
++		return nil, false, errServerClosed
+ 	}
+ 	if session, loaded := s.sessions[id]; loaded {
+-		return session, nil
++		return session, false, nil
+ 	}
+ 	if len(s.sessions)+len(s.streamOneSessions) >= s.maxSessions || s.preHandshakeCount >= s.maxPreHandshakeSessions() {
+-		return nil, errTooManySessions
++		return nil, false, errTooManySessions
++	}
++	if source != "" && s.preHandshakeBySource[source] >= s.maxPreHandshakePerSource() {
++		return nil, false, errTooManySessions
+ 	}
+ 	session := newServerSession(s, id)
+ 	session.preHandshakeTracked = true
++	session.preHandshakeSource = source
+ 	s.preHandshakeCount++
++	if source != "" {
++		if s.preHandshakeBySource == nil {
++			s.preHandshakeBySource = make(map[string]int)
++		}
++		s.preHandshakeBySource[source]++
++	}
+ 	s.sessions[id] = session
+-	return session, nil
++	return session, true, nil
+ }
+ 
+ func (s *Server) newStreamOneSession() (*serverSession, error) {
++	return s.newStreamOneSessionForSource("")
++}
++
++func (s *Server) newStreamOneSessionForSource(source string) (*serverSession, error) {
+ 	s.access.Lock()
+ 	defer s.access.Unlock()
+ 	if s.closed {
+@@ -342,12 +436,22 @@ func (s *Server) newStreamOneSession() (*serverSession, error) {
+ 	if len(s.sessions)+len(s.streamOneSessions) >= s.maxSessions || s.preHandshakeCount >= s.maxPreHandshakeSessions() {
+ 		return nil, errTooManySessions
+ 	}
++	if source != "" && s.preHandshakeBySource[source] >= s.maxPreHandshakePerSource() {
++		return nil, errTooManySessions
++	}
+ 	session := newServerSession(s, "")
+ 	session.streamOne = true
+ 	session.downloading = true
+ 	session.streaming = true
+ 	session.preHandshakeTracked = true
++	session.preHandshakeSource = source
+ 	s.preHandshakeCount++
++	if source != "" {
++		if s.preHandshakeBySource == nil {
++			s.preHandshakeBySource = make(map[string]int)
++		}
++		s.preHandshakeBySource[source]++
++	}
+ 	s.streamOneSessions[session] = struct{}{}
+ 	return session, nil
+ }
+@@ -357,6 +461,7 @@ func (s *Server) finishPreHandshake(session *serverSession) {
+ 	if session.preHandshakeTracked {
+ 		session.preHandshakeTracked = false
+ 		s.preHandshakeCount--
++		s.releasePreHandshakeSourceLocked(session.preHandshakeSource)
+ 	}
+ 	s.access.Unlock()
+ }
+@@ -374,6 +479,7 @@ func (s *Server) removeSession(session *serverSession) {
+ 	if removed && session.preHandshakeTracked {
+ 		session.preHandshakeTracked = false
+ 		s.preHandshakeCount--
++		s.releasePreHandshakeSourceLocked(session.preHandshakeSource)
+ 	}
+ 	s.access.Unlock()
+ }
+@@ -512,7 +618,7 @@ func (s *Server) serveDownload(writer http.ResponseWriter, request *http.Request
+ 		s.reject(writer, request, http.StatusBadRequest, "download is not allowed in stream-one mode")
+ 		return
+ 	}
+-	session, err := s.upsertSession(sessionID)
++	session, _, err := s.upsertSessionForSource(sessionID, sourceKey(request.RemoteAddr))
+ 	if err != nil {
+ 		s.reject(writer, request, http.StatusServiceUnavailable, err)
+ 		return
+@@ -534,7 +640,7 @@ func (s *Server) serveStreamOne(writer http.ResponseWriter, request *http.Reques
+ 		s.reject(writer, request, http.StatusBadRequest, "stream-one is not allowed")
+ 		return
+ 	}
+-	session, err := s.newStreamOneSession()
++	session, err := s.newStreamOneSessionForSource(sourceKey(request.RemoteAddr))
+ 	if err != nil {
+ 		s.reject(writer, request, http.StatusServiceUnavailable, err)
+ 		return
+@@ -569,7 +675,7 @@ func (s *Server) serveStreamUp(writer http.ResponseWriter, request *http.Request
+ 		s.reject(writer, request, http.StatusBadRequest, "stream-up is not allowed")
+ 		return
+ 	}
+-	session, err := s.upsertSession(sessionID)
++	session, _, err := s.upsertSessionForSource(sessionID, sourceKey(request.RemoteAddr))
+ 	if err != nil {
+ 		s.reject(writer, request, http.StatusServiceUnavailable, err)
+ 		return
+@@ -629,6 +735,7 @@ func (s *Server) pumpStreamBody(ctx context.Context, session *serverSession, bod
+ 			chunk := make([]byte, n)
+ 			copy(chunk, scratch[:n])
+ 			if err := session.pushStream(ctx, chunk); err != nil {
++				session.close()
+ 				return
+ 			}
+ 			if len(scratch) < streamUpReadSize && (n == len(scratch) || session.isHandshakeDone()) {
+@@ -671,23 +778,43 @@ func (s *Server) servePacketUp(writer http.ResponseWriter, request *http.Request
+ 		s.reject(writer, request, http.StatusBadRequest, "packet-up is not allowed")
+ 		return
+ 	}
+-	payload, bodyLength, status, err := s.readUplinkData(request)
++	seq, err := strconv.ParseUint(seqStr, 10, 64)
+ 	if err != nil {
+-		s.reject(writer, request, status, err)
++		s.reject(writer, request, http.StatusBadRequest, "bad seq: ", seqStr)
+ 		return
+ 	}
+-	seq, err := strconv.ParseUint(seqStr, 10, 64)
++	metaPayload, status, err := s.readUplinkMeta(request)
+ 	if err != nil {
+-		s.reject(writer, request, http.StatusBadRequest, "bad seq: ", seqStr)
++		s.reject(writer, request, status, err)
+ 		return
+ 	}
+-	session, err := s.upsertSession(sessionID)
++	if (s.meta.uplinkDataPlacement == placementAuto || s.meta.uplinkDataPlacement == placementBody) &&
++		request.ContentLength > int64(s.maxEachPost-len(metaPayload)) {
++		s.reject(writer, request, http.StatusRequestEntityTooLarge, E.New("upload too large: ", request.ContentLength))
++		return
++	}
++	session, created, err := s.upsertSessionForSource(sessionID, sourceKey(request.RemoteAddr))
+ 	if err != nil {
+ 		s.reject(writer, request, http.StatusServiceUnavailable, err)
+ 		return
+ 	}
+-	if err := session.push(request.Context(), seq, payload); err != nil {
+-		s.reject(writer, request, http.StatusInternalServerError, "upload: ", err)
++	payload, bodyLength, reserved, status, err := s.readUplinkBody(request, metaPayload, session.allowsGlobalBypass(seq))
++	if err != nil {
++		if created {
++			session.closeIfUnused()
++		}
++		s.reject(writer, request, status, err)
++		return
++	}
++	if err := session.pushPacket(request.Context(), seq, payload, reserved); err != nil {
++		if created {
++			session.closeIfUnused()
++		}
++		pushStatus := http.StatusInternalServerError
++		if errors.Is(err, errTooManyBufferedBytes) {
++			pushStatus = http.StatusServiceUnavailable
++		}
++		s.reject(writer, request, pushStatus, "upload: ", err)
+ 		return
+ 	}
+ 	if bodyLength == 0 {
+@@ -697,10 +824,9 @@ func (s *Server) servePacketUp(writer http.ResponseWriter, request *http.Request
+ 	writer.WriteHeader(http.StatusOK)
+ }
+ 
+-// readUplinkData extracts one packet-up payload per uplink_data_placement
+-// (Xray: header chunks <key>-<i>, cookie chunks <key>_<i>, body; auto
+-// concatenates all three).
+-func (s *Server) readUplinkData(request *http.Request) (payload []byte, bodyLength int, status int, err error) {
++// readUplinkMeta extracts packet-up header/cookie chunks before a session is
++// created so malformed or oversized metadata cannot allocate a session slot.
++func (s *Server) readUplinkMeta(request *http.Request) (payload []byte, status int, err error) {
+ 	placement := s.meta.uplinkDataPlacement
+ 	key := s.meta.uplinkDataKey
+ 	if placement == placementAuto || placement == placementHeader {
+@@ -712,12 +838,12 @@ func (s *Server) readUplinkData(request *http.Request) (payload []byte, bodyLeng
+ 			}
+ 			encoded.WriteString(chunk)
+ 			if encoded.Len() > base64.RawURLEncoding.EncodedLen(s.maxEachPost) {
+-				return nil, 0, http.StatusRequestEntityTooLarge, E.New("upload too large")
++				return nil, http.StatusRequestEntityTooLarge, E.New("upload too large")
+ 			}
+ 		}
+ 		data, err := base64.RawURLEncoding.DecodeString(encoded.String())
+ 		if err != nil {
+-			return nil, 0, http.StatusBadRequest, E.Cause(err, "header payload")
++			return nil, http.StatusBadRequest, E.Cause(err, "header payload")
+ 		}
+ 		payload = append(payload, data...)
+ 	}
+@@ -730,34 +856,110 @@ func (s *Server) readUplinkData(request *http.Request) (payload []byte, bodyLeng
+ 			}
+ 			encoded.WriteString(cookie.Value)
+ 			if encoded.Len() > base64.RawURLEncoding.EncodedLen(s.maxEachPost) {
+-				return nil, 0, http.StatusRequestEntityTooLarge, E.New("upload too large")
++				return nil, http.StatusRequestEntityTooLarge, E.New("upload too large")
+ 			}
+ 		}
+ 		data, err := base64.RawURLEncoding.DecodeString(encoded.String())
+ 		if err != nil {
+-			return nil, 0, http.StatusBadRequest, E.Cause(err, "cookie payload")
++			return nil, http.StatusBadRequest, E.Cause(err, "cookie payload")
+ 		}
+ 		payload = append(payload, data...)
+ 	}
+-	if placement == placementAuto || placement == placementBody {
+-		if request.ContentLength > int64(s.maxEachPost) {
+-			return nil, 0, http.StatusRequestEntityTooLarge, E.New("upload too large: ", request.ContentLength)
++	if len(payload) > s.maxEachPost {
++		return nil, http.StatusRequestEntityTooLarge, E.New("upload too large: ", len(payload))
++	}
++	return payload, 0, nil
++}
++
++// readUplinkBody reads the packet-up request body while charging all buffered
++// bytes against s.maxGlobalBufferedBytes (unless allowGlobalBypass is set so a
++// session's next expected seq can drain an already full buffer).
++func (s *Server) readUplinkBody(request *http.Request, metaPayload []byte, allowGlobalBypass bool) (payload []byte, bodyLength int, reserved int, status int, err error) {
++	reserve := func(n int) bool {
++		if n <= 0 {
++			return true
+ 		}
+-		body, err := io.ReadAll(io.LimitReader(request.Body, int64(s.maxEachPost)+1))
+-		if err != nil {
+-			return nil, 0, http.StatusBadRequest, E.Cause(err, "read body")
++		if allowGlobalBypass {
++			s.addGlobalBytes(n)
++			return true
+ 		}
+-		bodyLength = len(body)
+-		if payload == nil {
+-			payload = body
+-		} else {
+-			payload = append(payload, body...)
++		return s.tryReserveGlobalBytes(n)
++	}
++	if len(metaPayload) > 0 {
++		if !reserve(len(metaPayload)) {
++			return nil, 0, 0, http.StatusServiceUnavailable, errTooManyBufferedBytes
+ 		}
++		reserved = len(metaPayload)
+ 	}
+-	if len(payload) > s.maxEachPost {
+-		return nil, 0, http.StatusRequestEntityTooLarge, E.New("upload too large: ", len(payload))
++	placement := s.meta.uplinkDataPlacement
++	if placement != placementAuto && placement != placementBody {
++		return metaPayload, 0, reserved, 0, nil
++	}
++	remaining := s.maxEachPost - len(metaPayload)
++	if request.ContentLength > int64(remaining) {
++		s.releaseGlobalBytes(reserved)
++		return nil, 0, 0, http.StatusRequestEntityTooLarge, E.New("upload too large: ", request.ContentLength)
++	}
++	if request.Body == nil || request.ContentLength == 0 {
++		return metaPayload, 0, reserved, 0, nil
++	}
++	var body []byte
++	if request.ContentLength > 0 {
++		n := int(request.ContentLength)
++		if !reserve(n) {
++			s.releaseGlobalBytes(reserved)
++			return nil, 0, 0, http.StatusServiceUnavailable, errTooManyBufferedBytes
++		}
++		reserved += n
++		body = make([]byte, n)
++		if _, readErr := io.ReadFull(request.Body, body); readErr != nil {
++			s.releaseGlobalBytes(reserved)
++			return nil, 0, 0, http.StatusBadRequest, E.Cause(readErr, "read body")
++		}
++		var extra [1]byte
++		extraN, extraErr := request.Body.Read(extra[:])
++		if extraN > 0 {
++			s.releaseGlobalBytes(reserved)
++			return nil, 0, 0, http.StatusRequestEntityTooLarge, E.New("upload too large: ", n+extraN)
++		}
++		if extraErr != nil && extraErr != io.EOF {
++			s.releaseGlobalBytes(reserved)
++			return nil, 0, 0, http.StatusBadRequest, E.Cause(extraErr, "read body")
++		}
++	} else {
++		scratch := make([]byte, min(streamUpReadSize, remaining+1))
++		for {
++			n, readErr := request.Body.Read(scratch)
++			if n > 0 {
++				if len(body)+n > remaining {
++					s.releaseGlobalBytes(reserved)
++					return nil, 0, 0, http.StatusRequestEntityTooLarge, E.New("upload too large: ", len(body)+n)
++				}
++				if !reserve(n) {
++					s.releaseGlobalBytes(reserved)
++					return nil, 0, 0, http.StatusServiceUnavailable, errTooManyBufferedBytes
++				}
++				reserved += n
++				body = append(body, scratch[:n]...)
++			}
++			if readErr == io.EOF {
++				break
++			}
++			if readErr != nil {
++				s.releaseGlobalBytes(reserved)
++				return nil, 0, 0, http.StatusBadRequest, E.Cause(readErr, "read body")
++			}
++		}
++	}
++	bodyLength = len(body)
++	if len(metaPayload) == 0 {
++		payload = body
++	} else if len(body) == 0 {
++		payload = metaPayload
++	} else {
++		payload = append(metaPayload, body...)
+ 	}
+-	return payload, bodyLength, 0, nil
++	return payload, bodyLength, reserved, 0, nil
+ }
+ 
+ // extractMeta reads the session id and seq per the configured placements
+diff --git a/transport/v2rayxhttp/server_session.go b/transport/v2rayxhttp/server_session.go
+--- a/transport/v2rayxhttp/server_session.go
++++ b/transport/v2rayxhttp/server_session.go
+@@ -36,14 +36,16 @@ type serverSession struct {
+ 	created time.Time
+ 	done    chan struct{}
+ 
+-	access     sync.Mutex
+-	cond       *sync.Cond
+-	packets    map[uint64][]byte
+-	nextSeq    uint64
+-	current    []byte
+-	buffered   int
+-	maxPackets int
+-	maxBytes   int
++	access       sync.Mutex
++	cond         *sync.Cond
++	packets      map[uint64][]byte
++	nextSeq      uint64
++	current      []byte
++	buffered     int
++	pendingBytes int
++	pendingCount int
++	maxPackets   int
++	maxBytes     int
+ 	// stalledSince is when the buffer last became non-empty without the
+ 	// packet the reader needs; zero when not stalled.
+ 	stalledSince        time.Time
+@@ -52,6 +54,7 @@ type serverSession struct {
+ 	streamOne           bool
+ 	handshakeDone       bool
+ 	preHandshakeTracked bool
++	preHandshakeSource  string
+ 	uploadEOF           bool
+ 	downloading         bool
+ 	closed              bool
+@@ -97,48 +100,88 @@ func (s *serverSession) attachStream() bool {
+ 
+ // push adds one packet-up packet.
+ func (s *serverSession) push(ctx context.Context, seq uint64, payload []byte) error {
++	if !s.server.tryReserveGlobalBytes(len(payload)) {
++		return errTooManyBufferedBytes
++	}
++	return s.pushPacket(ctx, seq, payload, len(payload))
++}
++
++// pushPacket adds one packet-up packet whose bytes are already accounted in
++// s.server.globalBufferedBytes.
++func (s *serverSession) pushPacket(ctx context.Context, seq uint64, payload []byte, reserved int) error {
+ 	s.access.Lock()
+ 	defer s.access.Unlock()
+ 	if s.streaming {
++		s.server.releaseGlobalBytes(reserved)
+ 		return sessionErr("packet upload on a stream-up session")
+ 	}
+-	return s.pushLocked(ctx, seq, payload)
++	return s.pushLocked(ctx, seq, payload, reserved)
+ }
+ 
+ // pushStream adds the next chunk of a stream-up body.
+ func (s *serverSession) pushStream(ctx context.Context, payload []byte) error {
++	if !s.server.tryReserveGlobalBytes(len(payload)) {
++		return errTooManyBufferedBytes
++	}
+ 	s.access.Lock()
+ 	defer s.access.Unlock()
+ 	seq := s.streamSeq
+ 	s.streamSeq++
+-	return s.pushLocked(ctx, seq, payload)
++	return s.pushLocked(ctx, seq, payload, len(payload))
+ }
+ 
+-func (s *serverSession) pushLocked(ctx context.Context, seq uint64, payload []byte) error {
++func (s *serverSession) pushLocked(ctx context.Context, seq uint64, payload []byte, reserved int) error {
+ 	stop := context.AfterFunc(ctx, func() {
+ 		s.access.Lock()
+ 		s.cond.Broadcast()
+ 		s.access.Unlock()
+ 	})
+ 	defer stop()
++
++	waiting := false
++	defer func() {
++		if waiting {
++			s.pendingCount--
++			s.pendingBytes -= len(payload)
++		}
++	}()
++
+ 	for {
+ 		if s.closed {
++			s.server.releaseGlobalBytes(reserved)
+ 			return errSessionClosed
+ 		}
+ 		if s.uploadEOF {
++			s.server.releaseGlobalBytes(reserved)
+ 			return sessionErr("upload after end of stream")
+ 		}
+ 		if _, dup := s.packets[seq]; dup || seq < s.nextSeq {
++			s.server.releaseGlobalBytes(reserved)
+ 			return nil
+ 		}
+-		if seq == s.nextSeq || s.fitsLocked(len(payload)) {
++		if seq == s.nextSeq || s.fitsLocked(len(payload), waiting) {
+ 			break
+ 		}
++		if !waiting {
++			if !s.canWaitLocked(len(payload)) {
++				s.server.releaseGlobalBytes(reserved)
++				return errTooManyBufferedBytes
++			}
++			waiting = true
++			s.pendingCount++
++			s.pendingBytes += len(payload)
++		}
+ 		if err := ctx.Err(); err != nil {
++			s.server.releaseGlobalBytes(reserved)
+ 			return err
+ 		}
+ 		s.cond.Wait()
+ 	}
++	if waiting {
++		waiting = false
++		s.pendingCount--
++		s.pendingBytes -= len(payload)
++	}
+ 	if s.packets == nil {
+ 		s.packets = make(map[uint64][]byte)
+ 	}
+@@ -149,11 +192,47 @@ func (s *serverSession) pushLocked(ctx context.Context, seq uint64, payload []by
+ 	return nil
+ }
+ 
+-func (s *serverSession) fitsLocked(n int) bool {
++func (s *serverSession) fitsLocked(n int, waiting bool) bool {
+ 	if len(s.packets) >= s.maxPackets {
+ 		return false
+ 	}
+-	return s.buffered == 0 || s.buffered+n <= s.maxBytes
++	if waiting {
++		return s.buffered == 0 || s.buffered+n <= s.maxBytes
++	}
++	used := s.buffered + s.pendingBytes
++	return used == 0 || used+n <= s.maxBytes
++}
++
++func (s *serverSession) canWaitLocked(n int) bool {
++	if s.pendingCount == 0 {
++		return true
++	}
++	return s.pendingCount < s.maxPackets && s.buffered+s.pendingBytes+n <= s.maxBytes
++}
++
++func (s *serverSession) allowsGlobalBypass(seq uint64) bool {
++	s.access.Lock()
++	defer s.access.Unlock()
++	if s.closed || s.buffered == 0 || seq != s.nextSeq {
++		return false
++	}
++	_, dup := s.packets[seq]
++	return !dup
++}
++
++func (s *serverSession) closeIfUnused() bool {
++	s.access.Lock()
++	if s.closed || s.downloading || s.streaming || s.uploadEOF ||
++		s.nextSeq != 0 || len(s.packets) != 0 || s.pendingCount != 0 || s.current != nil {
++		s.access.Unlock()
++		return false
++	}
++	s.closed = true
++	close(s.done)
++	s.cond.Broadcast()
++	s.access.Unlock()
++	s.server.removeSession(s)
++	return true
+ }
+ 
+ func (s *serverSession) updateStallLocked() {
+@@ -199,6 +278,7 @@ func (s *serverSession) Read(b []byte) (int, error) {
+ 			delete(s.packets, s.nextSeq)
+ 			s.nextSeq++
+ 			s.buffered -= len(packet)
++			s.server.releaseGlobalBytes(len(packet))
+ 			s.updateStallLocked()
+ 			s.cond.Broadcast()
+ 			if len(packet) > 0 {
+@@ -286,6 +366,7 @@ func (s *serverSession) close() {
+ 	}
+ 	s.closed = true
+ 	close(s.done)
++	released := s.buffered
+ 	s.packets = nil
+ 	s.current = nil
+ 	s.buffered = 0
+@@ -295,6 +376,7 @@ func (s *serverSession) close() {
+ 	}
+ 	s.cond.Broadcast()
+ 	s.access.Unlock()
++	s.server.releaseGlobalBytes(released)
+ 	s.server.removeSession(s)
+ }
+ 
+diff --git a/transport/v2rayxhttp/server_test.go b/transport/v2rayxhttp/server_test.go
+--- a/transport/v2rayxhttp/server_test.go
++++ b/transport/v2rayxhttp/server_test.go
+@@ -19,6 +19,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+@@ -1595,3 +1596,331 @@ func TestServerXrayProbingParity(t *testing.T) {
+ 		}
+ 	})
+ }
++
++type countingBody struct {
++	data []byte
++	off  int
++	read atomic.Int64
++}
++
++func (b *countingBody) Read(p []byte) (int, error) {
++	if b.off >= len(b.data) {
++		return 0, io.EOF
++	}
++	n := copy(p, b.data[b.off:])
++	b.off += n
++	b.read.Add(int64(n))
++	return n, nil
++}
++
++func (b *countingBody) Close() error { return nil }
++
++func TestServerDoSHardening(t *testing.T) {
++	pad := strings.Repeat("0", 150)
++
++	t.Run("packet-up-no-body-read-when-rejected", func(t *testing.T) {
++		ts := newTestServer(t, option.V2RayXHTTPOptions{
++			Mode:              modePacketUp,
++			ServerMaxSessions: 2,
++		})
++		for i := 0; i < 2; i++ {
++			if got := ts.status(t, http.MethodPost, "/xh/s"+strconv.Itoa(i)+"/0", []byte("x")); got != http.StatusOK {
++				t.Fatalf("seed session %d: %d", i, got)
++			}
++		}
++
++		// Rejected by session limit: must not read the 1 MiB body.
++		body := &countingBody{data: make([]byte, 1<<20)}
++		req := httptest.NewRequest(http.MethodPost, "https://example.com/xh/s99/0", body)
++		req.ContentLength = int64(len(body.data))
++		req.RemoteAddr = "198.51.100.10:12345"
++		req.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
++		rec := httptest.NewRecorder()
++		ts.ServeHTTP(rec, req)
++		if rec.Code != http.StatusServiceUnavailable {
++			t.Fatalf("over-session-limit status = %d, want 503", rec.Code)
++		}
++		if got := body.read.Load(); got != 0 {
++			t.Fatalf("read %d bytes from rejected packet-up request, want 0", got)
++		}
++
++		// Rejected by invalid seq: must not read body or create a session.
++		badSeqBody := &countingBody{data: make([]byte, 64<<10)}
++		badSeqReq := httptest.NewRequest(http.MethodPost, "https://example.com/xh/badseq/nope", badSeqBody)
++		badSeqReq.ContentLength = int64(len(badSeqBody.data))
++		badSeqReq.RemoteAddr = "198.51.100.11:12345"
++		badSeqReq.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
++		badSeqRec := httptest.NewRecorder()
++		ts.ServeHTTP(badSeqRec, badSeqReq)
++		if badSeqRec.Code != http.StatusBadRequest {
++			t.Fatalf("bad seq status = %d, want 400", badSeqRec.Code)
++		}
++		if got := badSeqBody.read.Load(); got != 0 {
++			t.Fatalf("read %d bytes on bad seq, want 0", got)
++		}
++	})
++
++	t.Run("global-buffer-limit", func(t *testing.T) {
++		origGlobal := defaultServerMaxGlobalBufferedBytes
++		defaultServerMaxGlobalBufferedBytes = 2000
++		t.Cleanup(func() { defaultServerMaxGlobalBufferedBytes = origGlobal })
++
++		ts := newTestServer(t, option.V2RayXHTTPOptions{
++			Mode:                   modePacketUp,
++			ServerMaxBufferedBytes: 1000,
++			ScMaxEachPostBytes:     "1000",
++		})
++		if got := ts.status(t, http.MethodPost, "/xh/ga/1", make([]byte, 1000)); got != http.StatusOK {
++			t.Fatalf("ga seq 1: %d", got)
++		}
++		if got := ts.status(t, http.MethodPost, "/xh/gb/1", make([]byte, 1000)); got != http.StatusOK {
++			t.Fatalf("gb seq 1: %d", got)
++		}
++
++		// Global buffer is full (2000 bytes): new session upload is rejected
++		// without reading its body or leaking an unused session.
++		overBody := &countingBody{data: make([]byte, 500)}
++		overReq := httptest.NewRequest(http.MethodPost, "https://example.com/xh/gc/1", overBody)
++		overReq.ContentLength = int64(len(overBody.data))
++		overReq.RemoteAddr = "198.51.100.20:1000"
++		overReq.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
++		overRec := httptest.NewRecorder()
++		ts.ServeHTTP(overRec, overReq)
++		if overRec.Code != http.StatusServiceUnavailable {
++			t.Fatalf("over global limit status = %d, want 503", overRec.Code)
++		}
++		if got := overBody.read.Load(); got != 0 {
++			t.Fatalf("read %d bytes over global limit, want 0", got)
++		}
++		if got := ts.SessionCount(); got != 2 {
++			t.Fatalf("SessionCount = %d, want 2 (rejected upload must not leave unused session)", got)
++		}
++
++		// Chunked body (ContentLength == -1) also stops at global buffer limit.
++		chunkedReq := httptest.NewRequest(http.MethodPost, "https://example.com/xh/gd/1", &countingBody{data: make([]byte, 500)})
++		chunkedReq.ContentLength = -1
++		chunkedReq.RemoteAddr = "198.51.100.21:1000"
++		chunkedReq.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
++		chunkedRec := httptest.NewRecorder()
++		ts.ServeHTTP(chunkedRec, chunkedReq)
++		if chunkedRec.Code != http.StatusServiceUnavailable {
++			t.Fatalf("chunked over global limit status = %d, want 503", chunkedRec.Code)
++		}
++		if got := ts.SessionCount(); got != 2 {
++			t.Fatalf("SessionCount after chunked reject = %d, want 2", got)
++		}
++
++		// Next expected seq on an existing buffered session still gets through so
++		// the session can drain and free global buffer space.
++		if got := ts.status(t, http.MethodPost, "/xh/ga/0", make([]byte, 1000)); got != http.StatusOK {
++			t.Fatalf("ga seq 0 (drain unblock): %d, want 200", got)
++		}
++		connA, _ := ts.openDownload(t, "ga")
++		readN(t, connA, 2000)
++		_ = connA.Close()
++		waitFor(t, "ga removed", func() bool { return ts.SessionCount() == 1 })
++
++		// Global space is now available for session gc.
++		if got := ts.status(t, http.MethodPost, "/xh/gc/0", make([]byte, 500)); got != http.StatusOK {
++			t.Fatalf("gc seq 0 after drain: %d, want 200", got)
++		}
++		connB, _ := ts.openDownload(t, "gb")
++		if got := ts.status(t, http.MethodPost, "/xh/gb/0", make([]byte, 100)); got != http.StatusOK {
++			t.Fatalf("gb seq 0: %d", got)
++		}
++		readN(t, connB, 1100)
++		_ = connB.Close()
++		connC, _ := ts.openDownload(t, "gc")
++		readN(t, connC, 500)
++		_ = connC.Close()
++		waitFor(t, "all sessions removed", func() bool { return ts.SessionCount() == 0 })
++		if got := ts.globalBufferedBytes.Load(); got != 0 {
++			t.Fatalf("globalBufferedBytes = %d after drain, want 0", got)
++		}
++	})
++
++	t.Run("per-source-pre-handshake-limit", func(t *testing.T) {
++		defSrv, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{Path: "/xh"}, nil, &captureHandler{conns: make(chan net.Conn, 4)})
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer defSrv.Close()
++		if got := defSrv.maxPreHandshakePerSource(); got != 64 {
++			t.Fatalf("default maxPreHandshakePerSource = %d, want 64 (allows CDN sharing while preventing single-source lockout)", got)
++		}
++
++		ts := newTestServer(t, option.V2RayXHTTPOptions{
++			Mode:              modeAuto,
++			ServerMaxSessions: 32, // maxPreHandshake = 8, perSource = 2
++		})
++		sendPre := func(remoteAddr, sid string, streamOne bool) int {
++			if !streamOne {
++				req := httptest.NewRequest(http.MethodPost, "https://example.com/xh/"+sid+"/0", bytes.NewReader([]byte("x")))
++				req.RemoteAddr = remoteAddr
++				req.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
++				rec := httptest.NewRecorder()
++				ts.ServeHTTP(rec, req)
++				return rec.Code
++			}
++			pr, pw := io.Pipe()
++			req := httptest.NewRequest(http.MethodPost, "https://example.com/xh/", pr)
++			req.RemoteAddr = remoteAddr
++			req.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
++			rec := httptest.NewRecorder()
++			done := make(chan int, 1)
++			go func() {
++				ts.ServeHTTP(rec, req)
++				done <- rec.Code
++			}()
++			select {
++			case c := <-ts.handler.conns:
++				// Hold open pre-handshake briefly to verify limit, then close on cleanup.
++				t.Cleanup(func() {
++					_ = pw.Close()
++					_ = c.Close()
++				})
++				return http.StatusOK
++			case code := <-done:
++				_ = pw.Close()
++				return code
++			case <-time.After(2 * time.Second):
++				_ = pw.Close()
++				t.Fatal("stream-one pre-handshake request timed out")
++				return 0
++			}
++		}
++
++		// Attacker source fills its per-source quota (1 packet-up + 1 stream-one = 2).
++		if got := sendPre("198.51.100.50:1001", "att-0", false); got != http.StatusOK {
++			t.Fatalf("attacker 0: %d, want 200", got)
++		}
++		if got := sendPre("198.51.100.50:1002", "", true); got != http.StatusOK {
++			t.Fatalf("attacker 1 (stream-one): %d, want 200", got)
++		}
++		// Third from same source (including IPv4-mapped IPv6 and spoofed XFF) is blocked.
++		if got := sendPre("[::ffff:198.51.100.50]:1003", "att-2", false); got != http.StatusServiceUnavailable {
++			t.Fatalf("attacker 2 (mapped v6): %d, want 503", got)
++		}
++		xffReq := httptest.NewRequest(http.MethodPost, "https://example.com/xh/att-3/0", bytes.NewReader([]byte("x")))
++		xffReq.RemoteAddr = "198.51.100.50:1004"
++		xffReq.Header.Set("X-Forwarded-For", "203.0.113.99")
++		xffReq.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
++		xffRec := httptest.NewRecorder()
++		ts.ServeHTTP(xffRec, xffReq)
++		if xffRec.Code != http.StatusServiceUnavailable {
++			t.Fatalf("attacker with spoofed XFF: %d, want 503", xffRec.Code)
++		}
++
++		// A distinct source is NOT locked out.
++		if got := sendPre("203.0.113.10:2001", "good-0", false); got != http.StatusOK {
++			t.Fatalf("legitimate source 0: %d, want 200", got)
++		}
++		if got := sendPre("203.0.113.10:2002", "good-1", false); got != http.StatusOK {
++			t.Fatalf("legitimate source 1: %d, want 200", got)
++		}
++
++		// Completing handshake for att-0 frees its pre-handshake source slot.
++		ts.access.Lock()
++		att0 := ts.sessions["att-0"]
++		ts.access.Unlock()
++		att0.markHandshakeDone()
++		if got := sendPre("198.51.100.50:1005", "att-4", false); got != http.StatusOK {
++			t.Fatalf("attacker 4 after att-0 handshake done: %d, want 200", got)
++		}
++	})
++
++	t.Run("pending-pushes-counted-in-maxBytes", func(t *testing.T) {
++		ts := newTestServer(t, option.V2RayXHTTPOptions{
++			Mode:                   modePacketUp,
++			ServerMaxBufferedBytes: 1000,
++			ScMaxEachPostBytes:     "1000",
++		})
++		// Fill buffer to maxBytes=1000.
++		if got := ts.status(t, http.MethodPost, "/xh/pend/1", make([]byte, 1000)); got != http.StatusOK {
++			t.Fatalf("seq 1: %d", got)
++		}
++		// One pending push is allowed to wait for backpressure.
++		blocked := make(chan int, 1)
++		go func() { blocked <- ts.status(t, http.MethodPost, "/xh/pend/2", make([]byte, 1000)) }()
++		waitFor(t, "pending push parked", func() bool {
++			ts.access.Lock()
++			s := ts.sessions["pend"]
++			ts.access.Unlock()
++			if s == nil {
++				return false
++			}
++			s.access.Lock()
++			defer s.access.Unlock()
++			return s.pendingCount == 1 && s.pendingBytes == 1000
++		})
++		select {
++		case got := <-blocked:
++			t.Fatalf("first pending push returned %d instead of waiting", got)
++		default:
++		}
++
++		// A second concurrent pending push must be rejected instead of piling up
++		// unboundedly in cond.Wait().
++		if got := ts.status(t, http.MethodPost, "/xh/pend/3", make([]byte, 100)); got != http.StatusServiceUnavailable {
++			t.Fatalf("second pending push status = %d, want 503", got)
++		}
++		if got := ts.globalBufferedBytes.Load(); got != 2000 {
++			t.Fatalf("globalBufferedBytes = %d, want 2000", got)
++		}
++
++		// Unblock via seq 0 + download drain.
++		if got := ts.status(t, http.MethodPost, "/xh/pend/0", make([]byte, 1000)); got != http.StatusOK {
++			t.Fatalf("seq 0: %d", got)
++		}
++		conn, _ := ts.openDownload(t, "pend")
++		readN(t, conn, 3000)
++		select {
++		case got := <-blocked:
++			if got != http.StatusOK {
++				t.Fatalf("released pending push status = %d, want 200", got)
++			}
++		case <-time.After(5 * time.Second):
++			t.Fatal("pending push did not unblock after drain")
++		}
++		_ = conn.Close()
++		waitFor(t, "pend session removed", func() bool { return ts.SessionCount() == 0 })
++		if got := ts.globalBufferedBytes.Load(); got != 0 {
++			t.Fatalf("globalBufferedBytes = %d after close, want 0", got)
++		}
++
++		// Pending push bytes count toward maxBytes even when s.buffered alone
++		// would still have room (500 buffered + 600 pending + 400 new > 1000).
++		if got := ts.status(t, http.MethodPost, "/xh/pend2/1", make([]byte, 500)); got != http.StatusOK {
++			t.Fatalf("pend2 seq 1: %d", got)
++		}
++		blocked2 := make(chan int, 1)
++		go func() { blocked2 <- ts.status(t, http.MethodPost, "/xh/pend2/2", make([]byte, 600)) }()
++		waitFor(t, "pend2 pending push parked", func() bool {
++			ts.access.Lock()
++			s := ts.sessions["pend2"]
++			ts.access.Unlock()
++			if s == nil {
++				return false
++			}
++			s.access.Lock()
++			defer s.access.Unlock()
++			return s.pendingCount == 1 && s.pendingBytes == 600
++		})
++		if got := ts.status(t, http.MethodPost, "/xh/pend2/3", make([]byte, 400)); got != http.StatusServiceUnavailable {
++			t.Fatalf("pend2 seq 3 (500+600+400 > 1000) status = %d, want 503", got)
++		}
++		if got := ts.status(t, http.MethodPost, "/xh/pend2/0", make([]byte, 100)); got != http.StatusOK {
++			t.Fatalf("pend2 seq 0: %d", got)
++		}
++		conn2, _ := ts.openDownload(t, "pend2")
++		readN(t, conn2, 1200)
++		if got := <-blocked2; got != http.StatusOK {
++			t.Fatalf("pend2 released status = %d, want 200", got)
++		}
++		_ = conn2.Close()
++		waitFor(t, "pend2 removed", func() bool { return ts.SessionCount() == 0 })
++		if got := ts.globalBufferedBytes.Load(); got != 0 {
++			t.Fatalf("globalBufferedBytes = %d after pend2, want 0", got)
++		}
++	})
++}

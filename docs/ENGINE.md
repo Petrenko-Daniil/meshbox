@@ -113,6 +113,7 @@ Note: `with_naive_outbound` is not included in any profile. Per umbrella ADR-003
   - `sing-box-lx-0910-xhttp-server-hardening.patch` — XHTTP server hardening: post-`ServeHTTP` `ResponseController` panic guard, pre-handshake session cap and 10s timeout, `IdleTimeout` and `stream-up` keepalive write deadlines, and Xray probing parity
   - `sing-box-lx-1000-xmux-http2-close.patch` — XHTTP XMUX HTTP/2 retired connection cleanup: retries `CloseIdleConnections()` and closes tracked `net.Conn`s after async HTTP/2 stream cancellation so rotated connections do not linger until the 300s idle timeout
   - `sing-box-lx-1100-xhttp-mux-handshake.patch` — XHTTP pre-handshake completion for long-lived mux/XUDP handlers (`serverConn.HandshakeSuccess` + first downstream write, and `common/mux/router.go` reporting handshake success)
+  - `sing-box-lx-1200-xhttp-server-dos.patch` — XHTTP server DoS hardening: validate `seq`/meta and admit session before reading `packet-up` body, global upload buffer limit, per-source pre-handshake cap, and pending pushes counted in `maxBytes`
   - `sing-box-lx-0700-tlsfragment-split-inside-label.patch` — ClientHello fragmentation cuts strictly inside every SNI label before the public suffix
   - `sing-box-lx-0710-tlsfragment-keep-nodelay.patch` — keep `TCP_NODELAY` after the fragmented ClientHello
   - `sing-box-lx-0720-tlsfragment-sni-bounds.patch` — validate `server_name_list` and `host_name` lengths in `IndexTLSServerName` and slice `ServerName` to `sniLen` bytes

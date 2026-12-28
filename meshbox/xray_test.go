@@ -7,9 +7,6 @@ package meshbox_test
 //
 // Xray is taken from $MESHVPN_XRAY or from the cache that tools/fetch-xray.sh
 // fills (pinned version and checksum); tests skip cleanly when absent.
-//
-// With -race add -gcflags=all=-d=checkptr=0 (handled by `make test-xray`):
-// sing-vmess's Vision code uses unsafe pointer arithmetic that checkptr rejects.
 
 import (
 	"bytes"

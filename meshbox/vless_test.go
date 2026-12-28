@@ -226,8 +226,6 @@ func TestVLESSRealityConcurrentUsersRace(t *testing.T) {
 
 // TestVisionVLESSRealityIntegration tests VLESS+Reality+Vision server + client
 // (both meshbox): add user, connect, remove user, KillSessions <= 2s.
-// Note: sing-vmess's Vision uses unsafe pointer arithmetic that requires
-// -gcflags=all=-d=checkptr=0 under -race (handled by Makefile test-engine).
 func TestVisionVLESSRealityIntegration(t *testing.T) {
 	const sni = "reality.test"
 	hsHost, hsPort := startRealityCamouflage(t, sni)

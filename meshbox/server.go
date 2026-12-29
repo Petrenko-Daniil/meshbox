@@ -335,9 +335,9 @@ func (s *Server) UpsertInbound(spec InboundSpec) error {
 	s.entries[tag] = managedEntry{typ: inOpt.Type, isEndpoint: false, port: port}
 	switch v := spec.(type) {
 	case VLESSRealityInbound:
-		s.users[tag] = slices.Clone(v.Users)
+		s.users[tag] = cloneUsers(v.Users)
 	case Hysteria2Inbound:
-		s.users[tag] = slices.Clone(v.Users)
+		s.users[tag] = cloneUsers(v.Users)
 	default:
 		switch opts := inOpt.Options.(type) {
 		case *option.VLESSInboundOptions:
@@ -567,7 +567,7 @@ func (s *Server) Users(tag string) ([]User, error) {
 	if _, ok := s.entries[tag]; !ok {
 		return nil, fmt.Errorf("meshbox: unknown inbound %q", tag)
 	}
-	return slices.Clone(s.users[tag]), nil
+	return cloneUsers(s.users[tag]), nil
 }
 
 func (s *Server) replaceUsersLocked(tag string, users []User) error {
@@ -608,7 +608,7 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 			}
 		}
 		updater.UpdateUsers(vlessUsers)
-		s.users[tag] = users
+		s.users[tag] = cloneUsers(users)
 		s.tracker.authRev.Add(1)
 		s.closeRemovedCredentialsLocked(tag, entry.typ, oldUsers, users)
 		return nil
@@ -633,7 +633,7 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 			}
 		}
 		updater.UpdateUsers(hyUsers)
-		s.users[tag] = users
+		s.users[tag] = cloneUsers(users)
 		s.tracker.authRev.Add(1)
 		s.closeRemovedCredentialsLocked(tag, entry.typ, oldUsers, users)
 		return nil
@@ -642,26 +642,30 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 	}
 }
 
-// closeRemovedCredentialsLocked closes the live sessions of every credential
-// key present in oldUsers but no longer present in newUsers, so that removing
-// a user or credential (via RemoveUser, RemoveCredential, or ReplaceUsers)
-// tears down its live sessions automatically within the same call — no
-// separate KillSessions diff by the caller, and no new goroutine: the close
-// happens synchronously before replaceUsersLocked returns. Credential keys
-// that remain allowed (even under the same slot, such as during AddCredential)
-// are left untouched, matching meshbox#2 item 2.
+func cloneUsers(users []User) []User {
+	out := slices.Clone(users)
+	for i := range out {
+		out[i].Credentials = slices.Clone(out[i].Credentials)
+	}
+	return out
+}
+
+// Compare the effective authentication material even if the caller reuses
+// the same slot and credential ID. Fields for other protocols are ignored.
 func (s *Server) closeRemovedCredentialsLocked(tag, entryType string, oldUsers, newUsers []User) {
-	still := make(map[string]struct{}, len(newUsers))
+	still := make(map[string]Credential, len(newUsers))
 	for _, u := range newUsers {
 		for _, cred := range u.credentials() {
-			still[credentialName(u.Key, cred.ID)] = struct{}{}
+			still[credentialName(u.Key, cred.ID)] = cred
 		}
 	}
 	var removed []string
 	for _, u := range oldUsers {
 		for _, cred := range u.credentials() {
 			name := credentialName(u.Key, cred.ID)
-			if _, ok := still[name]; !ok {
+			next, ok := still[name]
+			if !ok || (entryType == "vless" && (next.UUID != cred.UUID || next.Flow != cred.Flow)) ||
+				(entryType == "hysteria2" && next.Password != cred.Password) {
 				removed = append(removed, name)
 			}
 		}
@@ -670,7 +674,7 @@ func (s *Server) closeRemovedCredentialsLocked(tag, entryType string, oldUsers, 
 		return
 	}
 	for _, name := range removed {
-		s.tracker.killUser(name)
+		s.tracker.killUserOnInbound(tag, name)
 	}
 	if entryType != "hysteria2" {
 		return

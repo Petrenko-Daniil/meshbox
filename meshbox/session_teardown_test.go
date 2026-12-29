@@ -101,6 +101,20 @@ func TestRemoveCredentialClosesOnlyItsOwnSession(t *testing.T) {
 	if got := srv.Sessions()[slotKey]; len(got) != 0 {
 		t.Fatalf("Sessions()[%s] = %+v, want 0 after RemoveCredential closed it", slotKey, got)
 	}
+	// Reusing the ID with a new secret must also retire the old QUIC connection.
+	users, err := srv.Users("hy2-teardown-cred")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := &users[0].Credentials[0]
+	next.Password = "replacement-password"
+	if err := srv.AddCredential("hy2-teardown-cred", slotKey, *next); err != nil {
+		t.Fatal(err)
+	}
+	waitConnClosed(t, cB, teardownLimit)
+	if got := srv.KillSessions(slotBName); got != 0 {
+		t.Fatalf("rotation left %d live sessions", got)
+	}
 }
 
 // TestReplaceUsersClosesRemovedUserSession covers the ReplaceUsers side of

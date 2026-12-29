@@ -189,3 +189,25 @@ func TestAWGPeerJSONMapSplitsEndpointPort(t *testing.T) {
 		t.Fatalf("awgPeerJSONMap = %+v, want address=198.51.100.1 port=51820", pm)
 	}
 }
+
+func TestVLESSRotationIsScopedToInbound(t *testing.T) {
+	s := &Server{tracker: newSessionTracker(nil)}
+	for _, tag := range []string{"a", "b"} {
+		c, peer := net.Pipe()
+		defer peer.Close()
+		defer s.tracker.RoutedConnection(t.Context(), c, adapter.InboundContext{Inbound: tag, User: "alice"}, nil, nil).Close()
+	}
+	old := []User{{Key: "alice", UUID: "first"}}
+	s.closeRemovedCredentialsLocked("a", "vless", old, old)
+	if len(s.tracker.snapshot()["alice"]) != 2 {
+		t.Fatal("no-op update disconnected client")
+	}
+	s.closeRemovedCredentialsLocked("a", "vless", old, []User{{Key: "alice", UUID: "second"}})
+	if got := s.tracker.snapshot()["alice"]; len(got) != 1 || got[0].Inbound != "b" {
+		t.Fatalf("remaining sessions = %+v", got)
+	}
+	s.closeRemovedCredentialsLocked("b", "vless", old, []User{{Key: "alice", UUID: "first", Flow: "xtls-rprx-vision"}})
+	if len(s.tracker.snapshot()) != 0 {
+		t.Fatal("old flow still active")
+	}
+}

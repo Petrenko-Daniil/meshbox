@@ -258,16 +258,17 @@ func outboundTag(outbound adapter.Outbound) string {
 }
 
 func (t *sessionTracker) killUser(userKey string) int {
+	return t.killUserOnInbound("", userKey)
+}
+
+func (t *sessionTracker) killUserOnInbound(tag, userKey string) int {
 	t.mu.Lock()
-	u := t.byUser[userKey]
 	var toKill []*activeSession
-	if len(u) > 0 {
-		toKill = make([]*activeSession, 0, len(u))
-		for id, s := range u {
+	for id, s := range t.byUser[userKey] {
+		if tag == "" || tag == s.info.Inbound {
 			toKill = append(toKill, s)
-			delete(t.sessions, id)
+			t.removeLocked(id, s)
 		}
-		delete(t.byUser, userKey)
 	}
 	t.cond.Broadcast()
 	t.mu.Unlock()

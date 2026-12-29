@@ -116,6 +116,7 @@ Note: `with_naive_outbound` is not included in any profile. Per umbrella ADR-003
   - `sing-box-lx-1200-xhttp-server-dos.patch` — XHTTP server DoS hardening: validate `seq`/meta and admit session before reading `packet-up` body, global upload buffer limit, per-source pre-handshake cap, and pending pushes counted in `maxBytes`
   - `sing-box-lx-1300-xmux-rotation-race.patch` — XHTTP XMUX rotation race fix: reserve `openUsage` under the pool mutex inside `acquireContext`/`getContext` (and `newDetachedClient`) before releasing `m.access`
   - `sing-box-lx-1400-httpupgrade-xray-compat.patch` — accept `Sec-WebSocket-Key` in the `v2rayhttpupgrade` server (still omitting `Sec-WebSocket-Accept`) for Xray v26.11.9 client interoperability
+  - `sing-box-lx-1500-xhttp-packetup-dos.patch` — XHTTP `packet-up` DoS fix: incremental chunked body reads with read deadline and `session.done` cancellation, single-flight authenticated-only `claimGlobalBypass`, and pre-decode combined header+cookie metadata bounds
   - `sing-box-lx-0700-tlsfragment-split-inside-label.patch` — ClientHello fragmentation cuts strictly inside every SNI label before the public suffix
   - `sing-box-lx-0710-tlsfragment-keep-nodelay.patch` — keep `TCP_NODELAY` after the fragmented ClientHello
   - `sing-box-lx-0720-tlsfragment-sni-bounds.patch` — validate `server_name_list` and `host_name` lengths in `IndexTLSServerName` and slice `ServerName` to `sniLen` bytes

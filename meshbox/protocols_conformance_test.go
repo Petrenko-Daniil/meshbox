@@ -615,9 +615,6 @@ func TestXrayVLESSTransportsWSAndHTTPUpgrade(t *testing.T) {
 						return socks
 					}
 
-					if trType == "httpupgrade" && pair.xrayClient {
-						t.Skip("known incompatibility: Xray v26.11.9 httpupgrade client sends Sec-WebSocket-Key, which sing-box-lx v2rayhttpupgrade server rejects as a real websocket request (HTTPUpgrade is deprecated in Xray v26.11.9)")
-					}
 					t.Run("tcp-echo", func(t *testing.T) {
 						verifyEchoAccepted(t, startClient(goodUUID, goodPath), echo)
 					})

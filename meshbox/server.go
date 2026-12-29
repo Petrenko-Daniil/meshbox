@@ -81,6 +81,7 @@ type Server struct {
 
 type awgPrefixOwner struct {
 	prefix  netip.Prefix
+	peer    string
 	userKey string
 }
 
@@ -127,7 +128,15 @@ func (s *Server) isUserAllowed(inboundTag, userKey string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry, ok := s.entries[inboundTag]
-	if !ok || entry.isEndpoint || (entry.typ != "vless" && entry.typ != "hysteria2") {
+	if entry.isEndpoint {
+		for _, owner := range s.awgIPs[inboundTag] {
+			if owner.userKey == userKey {
+				return true
+			}
+		}
+		return false
+	}
+	if !ok || (entry.typ != "vless" && entry.typ != "hysteria2") {
 		return true
 	}
 	for _, u := range s.users[inboundTag] {
@@ -145,19 +154,22 @@ func (s *Server) outboundExists(tag string) bool {
 	return ok
 }
 
-func (s *Server) resolveAWGUser(inboundTag string, source netip.Addr) string {
+// An empty user key is valid for an unlabelled peer. A missing prefix
+// on a managed endpoint, however, must never authorize queued traffic.
+func (s *Server) resolveAWGUser(tag string, source netip.Addr) (string, string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	owners := s.awgIPs[inboundTag]
-	bestBits := -1
-	bestUser := ""
+	owners, managed := s.awgIPs[tag]
+	if !managed {
+		return "", "", true
+	}
+	var best awgPrefixOwner
 	for _, o := range owners {
-		if o.prefix.Contains(source) && o.prefix.Bits() > bestBits {
-			bestBits = o.prefix.Bits()
-			bestUser = o.userKey
+		if o.prefix.Contains(source) && o.prefix.Bits() >= best.prefix.Bits() {
+			best = o
 		}
 	}
-	return bestUser
+	return best.userKey, best.peer, best.prefix.IsValid()
 }
 
 // Start starts the server box and any inbounds already registered.
@@ -787,18 +799,29 @@ func (s *Server) awgManagerLocked(tag string) (wireguardPeerManager, error) {
 }
 
 func (s *Server) setAWGPeersLocked(tag string, peers []AWGPeer) {
-	s.awgPeer[tag] = peers
+	peers = slices.Clone(peers)
+	next := make(map[string]AWGPeer, len(peers))
 	var owners []awgPrefixOwner
-	for _, p := range peers {
-		if p.UserKey == "" {
-			continue
-		}
+	for i, p := range peers {
+		peers[i].AllowedIPs = slices.Clone(p.AllowedIPs)
+		next[p.PublicKey] = p
 		for _, pfx := range p.AllowedIPs {
-			owners = append(owners, awgPrefixOwner{prefix: pfx.Masked(), userKey: p.UserKey})
+			owners = append(owners, awgPrefixOwner{prefix: pfx.Masked(), userKey: p.UserKey, peer: p.PublicKey})
 		}
 	}
+	retired := make(map[string]bool)
+	for _, old := range s.awgPeer[tag] {
+		p, ok := next[old.PublicKey]
+		if !ok || p.UserKey != old.UserKey || p.PreSharedKey != old.PreSharedKey || !slices.Equal(p.AllowedIPs, old.AllowedIPs) {
+			retired[old.PublicKey] = true
+		}
+	}
+	s.awgPeer[tag] = peers
 	s.awgIPs[tag] = owners
 	s.tracker.authRev.Add(1)
+	if len(retired) > 0 {
+		s.tracker.killPeers(tag, retired)
+	}
 }
 
 func toOptionWGPeer(p AWGPeer) (option.WireGuardPeer, error) {

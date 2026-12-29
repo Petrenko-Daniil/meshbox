@@ -211,3 +211,35 @@ func TestVLESSRotationIsScopedToInbound(t *testing.T) {
 		t.Fatal("old flow still active")
 	}
 }
+
+func TestAWGPeerRevocation(t *testing.T) {
+	s := &Server{entries: map[string]managedEntry{"wg": {isEndpoint: true}}, awgPeer: make(map[string][]AWGPeer), awgIPs: make(map[string][]awgPrefixOwner)}
+	s.tracker = newSessionTracker(s.resolveAWGUser)
+	s.tracker.isUserAllowed = s.isUserAllowed
+	peer := AWGPeer{PublicKey: "test-peer", UserKey: "slot", AllowedIPs: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}}
+	s.setAWGPeersLocked("wg", []AWGPeer{peer})
+	open := func() *stubFlowHandle {
+		h := new(stubFlowHandle)
+		f := s.tracker.RoutedFlow(t.Context(), adapter.InboundContext{Inbound: "wg", Source: M.Socksaddr{Addr: netip.MustParseAddr("192.0.2.1")}, Network: "udp"}, nil, stubOutbound{tag: "out"})
+		f.AttachFlow(h)
+		return h
+	}
+	h := open()
+	s.setAWGPeersLocked("wg", []AWGPeer{peer})
+	if h.closed != 0 {
+		t.Fatal("no-op changed session")
+	}
+	peer.PreSharedKey = "test-psk"
+	s.setAWGPeersLocked("wg", []AWGPeer{peer})
+	if h.closed != 1 {
+		t.Error("PSK change left session open")
+	}
+	h = open()
+	s.setAWGPeersLocked("wg", nil)
+	if h.closed != 1 || s.isUserAllowed("wg", "slot") {
+		t.Error("removed peer still active")
+	}
+	if open().closed != 1 {
+		t.Error("queued flow admitted after removal")
+	}
+}

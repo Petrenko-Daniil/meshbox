@@ -28,6 +28,7 @@ type SessionInfo struct {
 
 type activeSession struct {
 	info     SessionInfo
+	peer     string // AWG public key, internal only
 	outbound string // tag of the outbound the connection was routed to
 	close    func()
 }
@@ -35,7 +36,7 @@ type activeSession struct {
 type sessionTracker struct {
 	nextID         atomic.Uint64
 	authRev        atomic.Uint64
-	resolve        func(inbound string, source netip.Addr) string
+	resolve        func(inbound string, source netip.Addr) (string, string, bool)
 	isUserAllowed  func(inbound, userKey string) bool
 	outboundExists func(tag string) bool
 
@@ -52,7 +53,7 @@ type sessionTracker struct {
 	draining map[string]bool
 }
 
-func newSessionTracker(resolve func(inbound string, source netip.Addr) string) *sessionTracker {
+func newSessionTracker(resolve func(inbound string, source netip.Addr) (string, string, bool)) *sessionTracker {
 	t := &sessionTracker{
 		resolve:  resolve,
 		sessions: make(map[uint64]*activeSession),
@@ -62,16 +63,6 @@ func newSessionTracker(resolve func(inbound string, source netip.Addr) string) *
 	}
 	t.cond = sync.NewCond(&t.mu)
 	return t
-}
-
-func (t *sessionTracker) userFor(metadata adapter.InboundContext) string {
-	if metadata.User != "" {
-		return metadata.User
-	}
-	if t.resolve != nil && metadata.Source.Addr.IsValid() {
-		return t.resolve(metadata.Inbound, metadata.Source.Addr)
-	}
-	return ""
 }
 
 func (t *sessionTracker) beginRetire(tags map[string]struct{}) {
@@ -112,6 +103,14 @@ func (t *sessionTracker) addIfAllowed(id uint64, userKey string, metadata adapte
 	}
 	for {
 		rev := t.authRev.Load()
+		if t.resolve != nil && metadata.User == "" {
+			var allowed bool
+			userKey, s.peer, allowed = t.resolve(metadata.Inbound, metadata.Source.Addr)
+			if !allowed {
+				return false
+			}
+			s.info.UserKey = userKey
+		}
 		if outbound != "" && t.outboundExists != nil && !t.outboundExists(outbound) {
 			return false
 		}
@@ -214,13 +213,18 @@ func (t *sessionTracker) killOutbounds(tags map[string]struct{}) int {
 }
 
 func (t *sessionTracker) killInbound(tag string) int {
+	return t.killPeers(tag, nil)
+}
+
+// A nil peer filter selects the entire inbound.
+func (t *sessionTracker) killPeers(tag string, peers map[string]bool) int {
 	if tag == "" {
 		return 0
 	}
 	t.mu.Lock()
 	var toKill []*activeSession
 	for id, s := range t.sessions {
-		if s.info.Inbound != tag {
+		if s.info.Inbound != tag || (peers != nil && !peers[s.peer]) {
 			continue
 		}
 		toKill = append(toKill, s)
@@ -350,9 +354,9 @@ func (t *sessionTracker) waitOutboundDrained(ctx context.Context, tag string) bo
 }
 
 func (t *sessionTracker) RoutedConnection(_ context.Context, conn net.Conn, metadata adapter.InboundContext, _ adapter.Rule, outbound adapter.Outbound) net.Conn {
-	userKey := t.userFor(metadata)
+	userKey := metadata.User
 	outTag := outboundTag(outbound)
-	if userKey == "" && outTag == "" {
+	if userKey == "" && outTag == "" && t.resolve == nil {
 		return conn
 	}
 	id := t.nextID.Add(1)
@@ -370,9 +374,9 @@ func (t *sessionTracker) RoutedConnection(_ context.Context, conn net.Conn, meta
 }
 
 func (t *sessionTracker) RoutedPacketConnection(_ context.Context, conn N.PacketConn, metadata adapter.InboundContext, _ adapter.Rule, outbound adapter.Outbound) N.PacketConn {
-	userKey := t.userFor(metadata)
+	userKey := metadata.User
 	outTag := outboundTag(outbound)
-	if userKey == "" && outTag == "" {
+	if userKey == "" && outTag == "" && t.resolve == nil {
 		return conn
 	}
 	id := t.nextID.Add(1)
@@ -390,9 +394,9 @@ func (t *sessionTracker) RoutedPacketConnection(_ context.Context, conn N.Packet
 }
 
 func (t *sessionTracker) RoutedFlow(_ context.Context, metadata adapter.InboundContext, _ adapter.Rule, outbound adapter.Outbound) tun.FlowTracker {
-	userKey := t.userFor(metadata)
+	userKey := metadata.User
 	outTag := outboundTag(outbound)
-	if userKey == "" && outTag == "" {
+	if userKey == "" && outTag == "" && t.resolve == nil {
 		return nil
 	}
 	return &trackedFlow{tracker: t, userKey: userKey, outbound: outTag, metadata: metadata}

@@ -146,11 +146,20 @@ func TestAWGPeerAddRemoveIntegration(t *testing.T) {
 	}
 	took := waitConnClosed(t, c1, 2*time.Second)
 	t.Logf("peer1 live AWG session ended in %v", took)
+	// Reconnect so that removal itself has a live session to retire.
+	again, err := socks5Dial(socks1, tunTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if err := echoRoundTrip(again); err != nil {
+		t.Fatal(err)
+	}
 	if err := srv.RemoveAWGPeer("awg-in", p1Pub); err != nil {
 		t.Fatalf("RemoveAWGPeer: %v", err)
 	}
 	if len(srv.Sessions()[p1Key]) != 0 {
-		t.Fatalf("Sessions[%s] non-empty after KillSessions: %+v", p1Key, srv.Sessions()[p1Key])
+		t.Fatalf("Sessions[%s] non-empty after removal: %+v", p1Key, srv.Sessions()[p1Key])
 	}
 	// Removed peer1 must no longer be able to establish/round-trip traffic.
 	if blocked, bErr := socks5Dial(socks1, tunTarget); bErr == nil {
@@ -177,5 +186,12 @@ func TestAWGPeerAddRemoveIntegration(t *testing.T) {
 	}
 	if err := echoRoundTrip(c2); err != nil {
 		t.Fatalf("peer2 broken after ReplaceAWGPeers: %v", err)
+	}
+
+	if err := srv.ReplaceAWGPeers("awg-in", nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(srv.Sessions()[p2Key]) != 0 {
+		t.Fatal("replacement left removed peer active")
 	}
 }

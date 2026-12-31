@@ -1,0 +1,65 @@
+--- a/protocol/hysteria2/inbound.go
++++ b/protocol/hysteria2/inbound.go
+@@ -138,17 +138,7 @@
+ 				},
+ 			}
+ 		case C.Hysterai2MasqueradeTypeString:
+-			masqueradeHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-				if options.Masquerade.StringOptions.StatusCode != 0 {
+-					w.WriteHeader(options.Masquerade.StringOptions.StatusCode)
+-				}
+-				for key, values := range options.Masquerade.StringOptions.Headers {
+-					for _, value := range values {
+-						w.Header().Add(key, value)
+-					}
+-				}
+-				w.Write([]byte(options.Masquerade.StringOptions.Content))
+-			})
++			masqueradeHandler = stringMasquerade(options.Masquerade.StringOptions)
+ 		default:
+ 			return nil, E.New("unknown masquerade type: ", options.Masquerade.Type)
+ 		}
+@@ -327,3 +317,17 @@
+ func (h *Inbound) InterfaceUpdated(ctx context.Context) {
+ 	h.service.Reset()
+ }
++
++func stringMasquerade(options option.Hysteria2MasqueradeString) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		for key, values := range options.Headers {
++			for _, value := range values {
++				w.Header().Add(key, value)
++			}
++		}
++		if options.StatusCode != 0 {
++			w.WriteHeader(options.StatusCode)
++		}
++		_, _ = w.Write([]byte(options.Content))
++	})
++}
+--- /dev/null
++++ b/protocol/hysteria2/masquerade_test.go
+@@ -0,0 +1,23 @@
++package hysteria2
++
++import (
++	"net/http/httptest"
++	"testing"
++
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
++)
++
++func TestMasqueradeHeaders(t *testing.T) {
++	for _, code := range []int{0, 403} {
++		h := stringMasquerade(option.Hysteria2MasqueradeString{StatusCode: code, Content: "hello", Headers: badoption.HTTPHeader{"X-Test": {"a", "b"}}})
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
++		if code == 0 {
++			code = 200
++		}
++		if w.Code != code || len(w.Result().Header.Values("X-Test")) != 2 || w.Body.String() != "hello" {
++			t.Fatal(w.Result())
++		}
++	}
++}

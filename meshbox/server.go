@@ -66,7 +66,7 @@ type Server struct {
 	box     *Box
 	tracker *sessionTracker
 
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	routingMu sync.Mutex // serializes ApplyRouting and Close without holding mu during StartOutbound/ReplaceRules
 	started   bool
 	starting  bool
@@ -74,9 +74,12 @@ type Server struct {
 	closed    bool
 	entries   map[string]managedEntry
 	users     map[string][]User
+	userIndex map[string]map[string]struct{} // allowed credential names per inbound tag, mirrors users
 	awgPeer   map[string][]AWGPeer
 	// awgIPs maps endpoint tag -> peer prefix -> userKey for session attribution.
-	awgIPs map[string][]awgPrefixOwner
+	awgIPs   map[string][]awgPrefixOwner
+	awgUsers map[string]map[string]struct{}           // allowed userKeys per endpoint tag, mirrors awgIPs
+	awgExact map[string]map[netip.Addr]awgPrefixOwner // exact /32 and /128 winners per endpoint tag, mirrors awgIPs
 }
 
 type awgPrefixOwner struct {
@@ -111,11 +114,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		box:     b,
-		entries: make(map[string]managedEntry),
-		users:   make(map[string][]User),
-		awgPeer: make(map[string][]AWGPeer),
-		awgIPs:  make(map[string][]awgPrefixOwner),
+		box:       b,
+		entries:   make(map[string]managedEntry),
+		users:     make(map[string][]User),
+		userIndex: make(map[string]map[string]struct{}),
+		awgPeer:   make(map[string][]AWGPeer),
+		awgIPs:    make(map[string][]awgPrefixOwner),
+		awgUsers:  make(map[string]map[string]struct{}),
+		awgExact:  make(map[string]map[netip.Addr]awgPrefixOwner),
 	}
 	s.tracker = newSessionTracker(s.resolveAWGUser)
 	s.tracker.isUserAllowed = s.isUserAllowed
@@ -125,28 +131,18 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 }
 
 func (s *Server) isUserAllowed(inboundTag, userKey string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	entry, ok := s.entries[inboundTag]
 	if entry.isEndpoint {
-		for _, owner := range s.awgIPs[inboundTag] {
-			if owner.userKey == userKey {
-				return true
-			}
-		}
-		return false
+		_, allowed := s.awgUsers[inboundTag][userKey]
+		return allowed
 	}
 	if !ok || (entry.typ != "vless" && entry.typ != "hysteria2") {
 		return true
 	}
-	for _, u := range s.users[inboundTag] {
-		for _, cred := range u.credentials() {
-			if credentialName(u.Key, cred.ID) == userKey {
-				return true
-			}
-		}
-	}
-	return false
+	_, allowed := s.userIndex[inboundTag][userKey]
+	return allowed
 }
 
 func (s *Server) outboundExists(tag string) bool {
@@ -157,11 +153,17 @@ func (s *Server) outboundExists(tag string) bool {
 // An empty user key is valid for an unlabelled peer. A missing prefix
 // on a managed endpoint, however, must never authorize queued traffic.
 func (s *Server) resolveAWGUser(tag string, source netip.Addr) (string, string, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	owners, managed := s.awgIPs[tag]
 	if !managed {
 		return "", "", true
+	}
+	// Single-address prefixes (/32, /128) have the maximum bit length for their
+	// address family, so no overlapping prefix can be more specific; awgExact
+	// stores the last such entry in owners to match the >= tie-break below.
+	if o, ok := s.awgExact[tag][source]; ok {
+		return o.userKey, o.peer, true
 	}
 	var best awgPrefixOwner
 	for _, o := range owners {
@@ -347,9 +349,9 @@ func (s *Server) UpsertInbound(spec InboundSpec) error {
 	s.entries[tag] = managedEntry{typ: inOpt.Type, isEndpoint: false, port: port}
 	switch v := spec.(type) {
 	case VLESSRealityInbound:
-		s.users[tag] = cloneUsers(v.Users)
+		s.setUsersLocked(tag, cloneUsers(v.Users))
 	case Hysteria2Inbound:
-		s.users[tag] = cloneUsers(v.Users)
+		s.setUsersLocked(tag, cloneUsers(v.Users))
 	default:
 		switch opts := inOpt.Options.(type) {
 		case *option.VLESSInboundOptions:
@@ -357,13 +359,13 @@ func (s *Server) UpsertInbound(spec InboundSpec) error {
 			for _, u := range opts.Users {
 				users = append(users, User{Key: u.Name, UUID: u.UUID, Flow: u.Flow})
 			}
-			s.users[tag] = users
+			s.setUsersLocked(tag, users)
 		case *option.Hysteria2InboundOptions:
 			users := make([]User, 0, len(opts.Users))
 			for _, u := range opts.Users {
 				users = append(users, User{Key: u.Name, Password: u.Password})
 			}
-			s.users[tag] = users
+			s.setUsersLocked(tag, users)
 		}
 	}
 	return nil
@@ -384,6 +386,8 @@ func (s *Server) removeLocked(tag string) error {
 		}
 		delete(s.awgPeer, tag)
 		delete(s.awgIPs, tag)
+		delete(s.awgUsers, tag)
+		delete(s.awgExact, tag)
 	} else {
 		ctrl, ok := s.box.Inbound().(inboundManagerCtrl)
 		if !ok {
@@ -393,6 +397,7 @@ func (s *Server) removeLocked(tag string) error {
 			return fmt.Errorf("meshbox: remove inbound %q: %w", tag, err)
 		}
 		delete(s.users, tag)
+		delete(s.userIndex, tag)
 	}
 	delete(s.entries, tag)
 	s.tracker.authRev.Add(1)
@@ -620,7 +625,7 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 			}
 		}
 		updater.UpdateUsers(vlessUsers)
-		s.users[tag] = cloneUsers(users)
+		s.setUsersLocked(tag, cloneUsers(users))
 		s.tracker.authRev.Add(1)
 		s.closeRemovedCredentialsLocked(tag, entry.typ, oldUsers, users)
 		return nil
@@ -645,13 +650,34 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 			}
 		}
 		updater.UpdateUsers(hyUsers)
-		s.users[tag] = cloneUsers(users)
+		s.setUsersLocked(tag, cloneUsers(users))
 		s.tracker.authRev.Add(1)
 		s.closeRemovedCredentialsLocked(tag, entry.typ, oldUsers, users)
 		return nil
 	default:
 		return fmt.Errorf("meshbox: inbound %q (%s) does not support user management", tag, entry.typ)
 	}
+}
+
+func (s *Server) setUsersLocked(tag string, users []User) {
+	if s.users == nil {
+		s.users = make(map[string][]User)
+	}
+	s.users[tag] = users
+	if len(users) == 0 {
+		delete(s.userIndex, tag)
+		return
+	}
+	if s.userIndex == nil {
+		s.userIndex = make(map[string]map[string]struct{})
+	}
+	idx := make(map[string]struct{}, len(users))
+	for _, u := range users {
+		for _, cred := range u.credentials() {
+			idx[credentialName(u.Key, cred.ID)] = struct{}{}
+		}
+	}
+	s.userIndex[tag] = idx
 }
 
 func cloneUsers(users []User) []User {
@@ -802,11 +828,25 @@ func (s *Server) setAWGPeersLocked(tag string, peers []AWGPeer) {
 	peers = slices.Clone(peers)
 	next := make(map[string]AWGPeer, len(peers))
 	var owners []awgPrefixOwner
+	var exact map[netip.Addr]awgPrefixOwner
+	var users map[string]struct{}
 	for i, p := range peers {
 		peers[i].AllowedIPs = slices.Clone(p.AllowedIPs)
 		next[p.PublicKey] = p
 		for _, pfx := range p.AllowedIPs {
-			owners = append(owners, awgPrefixOwner{prefix: pfx.Masked(), userKey: p.UserKey, peer: p.PublicKey})
+			masked := pfx.Masked()
+			owner := awgPrefixOwner{prefix: masked, userKey: p.UserKey, peer: p.PublicKey}
+			owners = append(owners, owner)
+			if masked.IsSingleIP() {
+				if exact == nil {
+					exact = make(map[netip.Addr]awgPrefixOwner)
+				}
+				exact[masked.Addr()] = owner
+			}
+			if users == nil {
+				users = make(map[string]struct{})
+			}
+			users[p.UserKey] = struct{}{}
 		}
 	}
 	retired := make(map[string]bool)
@@ -818,6 +858,22 @@ func (s *Server) setAWGPeersLocked(tag string, peers []AWGPeer) {
 	}
 	s.awgPeer[tag] = peers
 	s.awgIPs[tag] = owners
+	if len(exact) > 0 {
+		if s.awgExact == nil {
+			s.awgExact = make(map[string]map[netip.Addr]awgPrefixOwner)
+		}
+		s.awgExact[tag] = exact
+	} else {
+		delete(s.awgExact, tag)
+	}
+	if len(users) > 0 {
+		if s.awgUsers == nil {
+			s.awgUsers = make(map[string]map[string]struct{})
+		}
+		s.awgUsers[tag] = users
+	} else {
+		delete(s.awgUsers, tag)
+	}
 	s.tracker.authRev.Add(1)
 	if len(retired) > 0 {
 		s.tracker.killPeers(tag, retired)

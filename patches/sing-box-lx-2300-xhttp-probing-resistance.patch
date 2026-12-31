@@ -1,0 +1,2182 @@
+--- a/transport/v2rayxhttp/server.go
++++ b/transport/v2rayxhttp/server.go
+@@ -78,6 +78,11 @@
+ 	streamUpReadSize = 32 << 10
+ 	// paddingTolerance is Xray's validationTolerance for tokenish padding.
+ 	paddingTolerance = 2
++	// notFoundBody is a minimal plain HTML 404 page used for every wrong-path,
++	// invalid, and unauthenticated response so active probers cannot distinguish
++	// the XHTTP path or Go's default http.NotFound signature ("404 page not found"
++	// + text/plain + X-Content-Type-Options: nosniff).
++	notFoundBody = "<!DOCTYPE html><html><head><title>404 Not Found</title></head><body><h1>404 Not Found</h1></body></html>\n"
+ )
+ 
+ var (
+@@ -185,6 +190,9 @@
+ 		return nil, err
+ 	}
+ 	path, _, _ := strings.Cut(options.Path, "?")
++	if strings.Trim(strings.TrimSpace(path), "/") == "" {
++		return nil, E.New("v2ray-xhttp: server path must be non-empty and not root \"/\"")
++	}
+ 	if !strings.HasPrefix(path, "/") {
+ 		path = "/" + path
+ 	}
+@@ -527,50 +535,76 @@
+ 
+ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+ 	if s.host != "" && !hostMatches(request.Host, s.host) {
+-		s.reject(writer, request, http.StatusNotFound, "bad host: ", request.Host)
++		s.reject(writer, request, "bad host: ", request.Host)
+ 		return
+ 	}
+-	if !strings.HasPrefix(request.URL.Path, s.path) {
+-		s.reject(writer, request, http.StatusNotFound, "bad path: ", request.URL.Path)
++	if !pathMatches(request.URL.Path, s.path) {
++		s.reject(writer, request, "bad path: ", request.URL.Path)
+ 		return
+ 	}
+-	s.writeResponseHeader(writer, request)
+-	// A CORS preflight carries Access-Control-Request-Method; an OPTIONS
+-	// without it is an upload (uplink_http_method OPTIONS).
++	// Reject CORS preflights identically to a wrong path: replying 200 with
++	// Access-Control-Allow-* before authentication is an active-probing oracle.
+ 	if request.Method == http.MethodOptions && request.Header.Get("Access-Control-Request-Method") != "" {
+-		writer.WriteHeader(http.StatusOK)
++		s.reject(writer, request, "cors preflight rejected")
+ 		return
+ 	}
+ 	padding := s.extractPadding(request)
+ 	if !s.paddingValid(padding) {
+-		s.reject(writer, request, http.StatusBadRequest, "invalid padding length: ", len(padding))
++		s.reject(writer, request, "invalid padding length: ", len(padding))
+ 		return
+ 	}
+ 	obfsPaddingAccepted := s.meta.xPaddingObfsMode && padding != ""
+ 	sessionID, seqStr := s.extractMeta(request)
+ 	if len(sessionID) > maxSessionIDLength {
+-		s.reject(writer, request, http.StatusBadRequest, "session id too long")
++		s.reject(writer, request, "session id too long")
+ 		return
+ 	}
+ 	if sessionID == "" {
+-		// Mirror Xray v26.11.9: any request with empty sessionID (including GET
+-		// or paths like <base>// and <base>//0) routes to stream-one.
++		// Reject empty-session probes that cannot be valid stream-one requests:
++		// GET/HEAD (no request body), non-empty seq (e.g. <base>//0), or extra
++		// path segments when session/seq live in the path (e.g. <base>//).
++		if request.Method == http.MethodGet || request.Method == http.MethodHead || seqStr != "" ||
++			((s.meta.sessionPlacement == placementPath || s.meta.seqPlacement == placementPath) && request.URL.Path != s.path) {
++			s.reject(writer, request, "invalid empty-session request: ", request.Method, " ", request.URL.Path)
++			return
++		}
+ 		s.serveStreamOne(writer, request)
+ 		return
+ 	}
+ 	uplink := request.Method != http.MethodGet || seqStr != ""
+ 	switch {
+ 	case uplink && seqStr == "":
++		if request.Method == http.MethodHead {
++			s.reject(writer, request, "invalid stream-up method: HEAD")
++			return
++		}
+ 		s.serveStreamUp(writer, request, sessionID, obfsPaddingAccepted)
+ 	case uplink:
++		if request.Method == http.MethodHead {
++			s.reject(writer, request, "invalid packet-up method: HEAD")
++			return
++		}
+ 		s.servePacketUp(writer, request, sessionID, seqStr)
+ 	default:
+ 		s.serveDownload(writer, request, sessionID)
+ 	}
+ }
+ 
+-func (s *Server) reject(writer http.ResponseWriter, request *http.Request, status int, message ...any) {
+-	writer.WriteHeader(status)
++func (s *Server) writeNotFound(writer http.ResponseWriter, request *http.Request) {
++	header := writer.Header()
++	header.Set("Content-Type", "text/html; charset=utf-8")
++	header.Set("Content-Length", strconv.Itoa(len(notFoundBody)))
++	writer.WriteHeader(http.StatusNotFound)
++	if request == nil || request.Method != http.MethodHead {
++		_, _ = io.WriteString(writer, notFoundBody)
++	}
++	if flusher, ok := writer.(http.Flusher); ok {
++		flusher.Flush()
++	}
++}
++
++func (s *Server) reject(writer http.ResponseWriter, request *http.Request, message ...any) {
++	s.writeNotFound(writer, request)
+ 	if s.logger != nil {
+ 		s.logger.DebugContext(request.Context(), "v2ray-xhttp: ", fmt.Sprint(message...), " from ", request.RemoteAddr)
+ 	}
+@@ -585,24 +619,22 @@
+ 	}
+ }
+ 
+-func (s *Server) startDownlinkResponse(writer http.ResponseWriter) (http.Flusher, bool) {
+-	s.setDownlinkHeaders(writer)
+-	writer.WriteHeader(http.StatusOK)
+-	flusher, ok := writer.(http.Flusher)
+-	if !ok {
+-		return nil, false
+-	}
+-	flusher.Flush()
+-	return flusher, true
+-}
+-
+ func (s *Server) runSessionConn(ctx context.Context, writer http.ResponseWriter, flusher http.Flusher, request *http.Request, session *serverSession) {
+ 	conn := newServerConn(session, writer, flusher, request)
+ 	handlerCtx := log.ContextWithNewID(ctx)
+ 	// The source is the TCP peer: X-Forwarded-For is client-controlled.
+ 	source := M.ParseSocksaddr(request.RemoteAddr).Unwrap()
+ 	s.handler.NewConnectionEx(handlerCtx, conn, source, M.Socksaddr{}, func(error) { conn.Close() })
+-	session.markHandshakeDone()
++	if !session.isClosed() {
++		session.markAuthenticated()
++	} else {
++		session.markHandshakeDone()
++	}
++	// Once authenticated, a split download can acknowledge the GET so clients
++	// and proxies see HTTP 200 even before the first downstream payload byte.
++	if !session.streamOne && session.isAuthenticated() {
++		conn.acknowledgeDownload()
++	}
+ 	// "A ResponseWriter may not be used after ServeHTTP has returned."
+ 	select {
+ 	case <-ctx.Done():
+@@ -611,24 +643,33 @@
+ 	}
+ 	conn.Close()
+ 	conn.finish()
++	if !conn.hasSentHeaders() {
++		if session.isAuthenticated() {
++			s.writeResponsePadding(writer)
++			s.setDownlinkHeaders(writer)
++			writer.WriteHeader(http.StatusOK)
++		} else {
++			s.writeNotFound(writer, request)
++		}
++	}
+ }
+ 
+ func (s *Server) serveDownload(writer http.ResponseWriter, request *http.Request, sessionID string) {
+ 	if s.mode == modeStreamOne {
+-		s.reject(writer, request, http.StatusBadRequest, "download is not allowed in stream-one mode")
++		s.reject(writer, request, "download is not allowed in stream-one mode")
+ 		return
+ 	}
+ 	session, _, err := s.upsertSessionForSource(sessionID, sourceKey(request.RemoteAddr))
+ 	if err != nil {
+-		s.reject(writer, request, http.StatusServiceUnavailable, err)
++		s.reject(writer, request, err)
+ 		return
+ 	}
+ 	if !session.attachDownload() {
+-		s.reject(writer, request, http.StatusConflict, "duplicate download for session ", sessionID)
++		s.reject(writer, request, "duplicate download for session ", sessionID)
+ 		return
+ 	}
+ 	defer session.close()
+-	flusher, ok := s.startDownlinkResponse(writer)
++	flusher, ok := writer.(http.Flusher)
+ 	if !ok {
+ 		return
+ 	}
+@@ -637,21 +678,18 @@
+ 
+ func (s *Server) serveStreamOne(writer http.ResponseWriter, request *http.Request) {
+ 	if s.mode == modePacketUp {
+-		s.reject(writer, request, http.StatusBadRequest, "stream-one is not allowed")
++		s.reject(writer, request, "stream-one is not allowed")
+ 		return
+ 	}
+ 	session, err := s.newStreamOneSessionForSource(sourceKey(request.RemoteAddr))
+ 	if err != nil {
+-		s.reject(writer, request, http.StatusServiceUnavailable, err)
++		s.reject(writer, request, err)
+ 		return
+ 	}
+ 	defer session.close()
+ 
+ 	// HTTP/1.1 would otherwise stop the body once the response starts.
+ 	_ = http.NewResponseController(writer).EnableFullDuplex()
+-	// Mirror Xray v26.11.9: do not flush HTTP 200 before the first downstream
+-	// write (or completion), so active probes cannot distinguish stream-one.
+-	s.setDownlinkHeaders(writer)
+ 	flusher, ok := writer.(http.Flusher)
+ 	if !ok {
+ 		return
+@@ -672,26 +710,22 @@
+ 
+ func (s *Server) serveStreamUp(writer http.ResponseWriter, request *http.Request, sessionID string, obfsPaddingAccepted bool) {
+ 	if s.mode == modePacketUp || s.mode == modeStreamOne {
+-		s.reject(writer, request, http.StatusBadRequest, "stream-up is not allowed")
++		s.reject(writer, request, "stream-up is not allowed")
+ 		return
+ 	}
+ 	session, _, err := s.upsertSessionForSource(sessionID, sourceKey(request.RemoteAddr))
+ 	if err != nil {
+-		s.reject(writer, request, http.StatusServiceUnavailable, err)
++		s.reject(writer, request, err)
+ 		return
+ 	}
+ 	if !session.attachStream() {
+-		s.reject(writer, request, http.StatusConflict, "duplicate upload for session ", sessionID)
++		s.reject(writer, request, "duplicate upload for session ", sessionID)
+ 		return
+ 	}
+ 	// HTTP/1.1 would otherwise stop the body once the response starts.
+ 	_ = http.NewResponseController(writer).EnableFullDuplex()
+-	// Mirror Xray v26.11.9: prepare headers without flushing 200 before data.
+-	writer.Header().Set("X-Accel-Buffering", "no")
+-	writer.Header().Set("Cache-Control", "no-store")
+-	guard := newResponseGuard(writer)
+-	// Keepalive padding on the open upload response, as Xray does for clients
+-	// that sent legacy (Referer) or obfs padding.
++	guard := newResponseGuard(s, writer)
++	// Keepalive padding on the open upload response once authenticated.
+ 	var (
+ 		stop          chan struct{}
+ 		keepaliveDone chan struct{}
+@@ -701,15 +735,6 @@
+ 		keepaliveDone = make(chan struct{})
+ 		go s.streamUpKeepalive(session, guard, stop, keepaliveDone)
+ 	}
+-	defer func() {
+-		if stop != nil {
+-			close(stop)
+-		}
+-		guard.close()
+-		if keepaliveDone != nil {
+-			<-keepaliveDone
+-		}
+-	}()
+ 	ctx := request.Context()
+ 	pumpDone := make(chan struct{})
+ 	go func() {
+@@ -722,9 +747,25 @@
+ 	case <-ctx.Done():
+ 	case <-session.done:
+ 	}
++	if stop != nil {
++		close(stop)
++	}
++	guard.close()
++	if keepaliveDone != nil {
++		<-keepaliveDone
++	}
+ 	if err := http.NewResponseController(writer).SetReadDeadline(time.Now().Add(-time.Second)); err == nil {
+ 		<-pumpDone
+ 	}
++	if !guard.wroteHeaders() {
++		if session.isAuthenticated() {
++			s.writeResponsePadding(writer)
++			writer.Header().Set("Cache-Control", "no-store")
++			writer.WriteHeader(http.StatusOK)
++		} else {
++			s.writeNotFound(writer, request)
++		}
++	}
+ }
+ 
+ func (s *Server) pumpStreamBody(ctx context.Context, session *serverSession, body io.ReadCloser) {
+@@ -764,7 +805,7 @@
+ 			return
+ 		case <-timer.C:
+ 		}
+-		if !session.isHandshakeDone() {
++		if !session.isAuthenticated() {
+ 			continue
+ 		}
+ 		if !guard.write([]byte(strings.Repeat("X", s.paddingRange.rand()))) {
+@@ -775,27 +816,27 @@
+ 
+ func (s *Server) servePacketUp(writer http.ResponseWriter, request *http.Request, sessionID, seqStr string) {
+ 	if s.mode == modeStreamUp || s.mode == modeStreamOne {
+-		s.reject(writer, request, http.StatusBadRequest, "packet-up is not allowed")
++		s.reject(writer, request, "packet-up is not allowed")
+ 		return
+ 	}
+ 	seq, err := strconv.ParseUint(seqStr, 10, 64)
+ 	if err != nil {
+-		s.reject(writer, request, http.StatusBadRequest, "bad seq: ", seqStr)
++		s.reject(writer, request, "bad seq: ", seqStr)
+ 		return
+ 	}
+ 	metaDecodedLen, err := s.uplinkMetaDecodedBound(request)
+ 	if err != nil {
+-		s.reject(writer, request, http.StatusRequestEntityTooLarge, err)
++		s.reject(writer, request, err)
+ 		return
+ 	}
+ 	bodyPlacement := s.meta.uplinkDataPlacement == placementAuto || s.meta.uplinkDataPlacement == placementBody
+ 	if bodyPlacement && request.ContentLength > int64(s.maxEachPost-metaDecodedLen) {
+-		s.reject(writer, request, http.StatusRequestEntityTooLarge, E.New("upload too large: ", request.ContentLength))
++		s.reject(writer, request, E.New("upload too large: ", request.ContentLength))
+ 		return
+ 	}
+ 	session, created, err := s.upsertSessionForSource(sessionID, sourceKey(request.RemoteAddr))
+ 	if err != nil {
+-		s.reject(writer, request, http.StatusServiceUnavailable, err)
++		s.reject(writer, request, err)
+ 		return
+ 	}
+ 	releaseBypass, allowBypass := session.claimGlobalBypass(seq)
+@@ -812,44 +853,48 @@
+ 			if created {
+ 				session.closeIfUnused()
+ 			}
+-			s.reject(writer, request, http.StatusServiceUnavailable, errTooManyBufferedBytes)
++			s.reject(writer, request, errTooManyBufferedBytes)
+ 			return
+ 		}
+ 	}
+-	metaPayload, status, err := s.readUplinkMeta(request)
++	metaPayload, _, err := s.readUplinkMeta(request)
+ 	if err != nil {
+ 		if created {
+ 			session.closeIfUnused()
+ 		}
+-		s.reject(writer, request, status, err)
++		s.reject(writer, request, err)
+ 		return
+ 	}
+ 	if bodyPlacement && request.ContentLength > int64(s.maxEachPost-len(metaPayload)) {
+ 		if created {
+ 			session.closeIfUnused()
+ 		}
+-		s.reject(writer, request, http.StatusRequestEntityTooLarge, E.New("upload too large: ", request.ContentLength))
++		s.reject(writer, request, E.New("upload too large: ", request.ContentLength))
+ 		return
+ 	}
+-	payload, bodyLength, reserved, status, err := s.readUplinkBody(writer, request, session, metaPayload, allowBypass)
++	payload, bodyLength, reserved, _, err := s.readUplinkBody(writer, request, session, metaPayload, allowBypass)
+ 	if err != nil {
+ 		if created {
+ 			session.closeIfUnused()
+ 		}
+-		s.reject(writer, request, status, err)
++		s.reject(writer, request, err)
+ 		return
+ 	}
+ 	if err := session.pushPacket(request.Context(), seq, payload, reserved); err != nil {
+ 		if created {
+ 			session.closeIfUnused()
+ 		}
+-		pushStatus := http.StatusInternalServerError
+-		if errors.Is(err, errTooManyBufferedBytes) {
+-			pushStatus = http.StatusServiceUnavailable
++		s.reject(writer, request, "upload: ", err)
++		return
++	}
++	if !session.waitAuthenticated(request.Context()) {
++		if request.Context().Err() != nil {
++			return
+ 		}
+-		s.reject(writer, request, pushStatus, "upload: ", err)
++		s.reject(writer, request, "packet-up closed before authentication")
+ 		return
+ 	}
++	s.writeResponsePadding(writer)
+ 	if bodyLength == 0 {
+ 		// Requests without a body are usually cacheable by default.
+ 		writer.Header().Set("Cache-Control", "no-store")
+@@ -1113,8 +1158,7 @@
+ 	return
+ }
+ 
+-// extractPadding finds the client's padding value (Xray's
+-// ExtractXPaddingFromRequest).
++// extractPadding finds the client's padding value.
+ func (s *Server) extractPadding(request *http.Request) string {
+ 	m := &s.meta
+ 	if !m.xPaddingObfsMode {
+@@ -1122,22 +1166,30 @@
+ 			if u, err := url.Parse(referer); err == nil {
+ 				return u.Query().Get("x_padding")
+ 			}
+-		} else {
+-			return request.URL.Query().Get("x_padding")
++			return ""
+ 		}
++		return request.URL.Query().Get("x_padding")
+ 	}
+-	if cookie, err := request.Cookie(m.xPaddingKey); err == nil && cookie.Value != "" {
+-		return cookie.Value
+-	}
+-	if value := request.Header.Get(m.xPaddingHeader); value != "" {
+-		if m.xPaddingPlacement == placementHeader {
+-			return value
++	switch m.xPaddingPlacement {
++	case placementCookie:
++		if cookie, err := request.Cookie(m.xPaddingKey); err == nil {
++			return cookie.Value
+ 		}
+-		if u, err := url.Parse(value); err == nil {
+-			return u.Query().Get(m.xPaddingKey)
++		return ""
++	case placementHeader:
++		return request.Header.Get(m.xPaddingHeader)
++	case placementQueryInHeader:
++		if value := request.Header.Get(m.xPaddingHeader); value != "" {
++			if u, err := url.Parse(value); err == nil {
++				return u.Query().Get(m.xPaddingKey)
++			}
+ 		}
++		return ""
++	case placementQuery:
++		return request.URL.Query().Get(m.xPaddingKey)
++	default:
++		return ""
+ 	}
+-	return request.URL.Query().Get(m.xPaddingKey)
+ }
+ 
+ // paddingValid checks the padding length against x_padding_bytes (Xray's
+@@ -1154,44 +1206,23 @@
+ 	return len(value) >= from && len(value) <= to
+ }
+ 
+-// writeResponseHeader sets the CORS headers of Xray's WriteResponseHeader and
+-// the response padding.
+-func (s *Server) writeResponseHeader(writer http.ResponseWriter, request *http.Request) {
+-	header := writer.Header()
+-	if origin := request.Header.Get("Origin"); origin == "" {
+-		header.Set("Access-Control-Allow-Origin", "*")
+-	} else {
+-		header.Set("Access-Control-Allow-Origin", origin)
+-	}
++// writeResponsePadding sets operator-configured obfuscation padding on
++// authenticated responses only. Default non-obfs X-Padding: XXXX... and CORS
++// headers are never emitted.
++func (s *Server) writeResponsePadding(writer http.ResponseWriter) {
+ 	m := &s.meta
+-	if m.sessionPlacement == placementCookie || m.seqPlacement == placementCookie ||
+-		m.xPaddingPlacement == placementCookie || m.uplinkDataPlacement == placementCookie {
+-		header.Set("Access-Control-Allow-Credentials", "true")
+-	}
+-	if request.Method == http.MethodOptions {
+-		if method := request.Header.Get("Access-Control-Request-Method"); method != "" {
+-			header.Set("Access-Control-Allow-Methods", method)
+-		} else {
+-			header.Set("Access-Control-Allow-Methods", "*")
+-		}
+-		if headers := request.Header.Get("Access-Control-Request-Headers"); headers != "" {
+-			header.Set("Access-Control-Allow-Headers", headers)
+-		} else {
+-			header.Set("Access-Control-Allow-Headers", "*")
+-		}
++	if !m.xPaddingObfsMode {
++		return
+ 	}
+ 	n := s.paddingRange.rand()
+ 	if n <= 0 {
+ 		return
+ 	}
+-	if !m.xPaddingObfsMode {
+-		header.Set("X-Padding", strings.Repeat("X", n))
+-		return
+-	}
+ 	pad := strings.Repeat("X", n)
+ 	if m.xPaddingMethod == methodTokenish {
+ 		pad = generateTokenishPaddingBase62(n)
+ 	}
++	header := writer.Header()
+ 	switch m.xPaddingPlacement {
+ 	case placementHeader:
+ 		header.Set(m.xPaddingHeader, pad)
+@@ -1202,6 +1233,13 @@
+ 	}
+ }
+ 
++func pathMatches(reqPath, basePath string) bool {
++	if strings.HasSuffix(basePath, "/") {
++		return strings.HasPrefix(reqPath, basePath)
++	}
++	return reqPath == basePath || strings.HasPrefix(reqPath, basePath+"/")
++}
++
+ // hostMatches compares an HTTP Host with the configured host, ignoring the
+ // port and case.
+ func hostMatches(requestHost, configured string) bool {
+@@ -1214,18 +1252,21 @@
+ // responseGuard serializes writes to a ResponseWriter with bounded write
+ // deadlines and prevents ResponseController calls once ServeHTTP finishes.
+ type responseGuard struct {
++	server           *Server
+ 	writer           http.ResponseWriter
+ 	flusher          http.Flusher
+ 	controller       *http.ResponseController
+ 	access           sync.Mutex
+ 	closed           bool
++	headersSent      bool
+ 	controllerAccess sync.Mutex
+ 	finished         bool
+ }
+ 
+-func newResponseGuard(writer http.ResponseWriter) *responseGuard {
++func newResponseGuard(server *Server, writer http.ResponseWriter) *responseGuard {
+ 	flusher, _ := writer.(http.Flusher)
+ 	return &responseGuard{
++		server:     server,
+ 		writer:     writer,
+ 		flusher:    flusher,
+ 		controller: http.NewResponseController(writer),
+@@ -1242,12 +1283,27 @@
+ 	return true
+ }
+ 
++func (g *responseGuard) wroteHeaders() bool {
++	g.access.Lock()
++	sent := g.headersSent
++	g.access.Unlock()
++	return sent
++}
++
+ func (g *responseGuard) write(p []byte) bool {
+ 	g.access.Lock()
+ 	defer g.access.Unlock()
+ 	if g.closed {
+ 		return false
+ 	}
++	if !g.headersSent {
++		g.headersSent = true
++		if g.server != nil {
++			g.server.writeResponsePadding(g.writer)
++		}
++		g.writer.Header().Set("X-Accel-Buffering", "no")
++		g.writer.Header().Set("Cache-Control", "no-store")
++	}
+ 	if !g.setWriteDeadline(time.Now().Add(streamUpWriteTimeout)) {
+ 		return false
+ 	}
+--- a/transport/v2rayxhttp/server_session.go
++++ b/transport/v2rayxhttp/server_session.go
+@@ -30,6 +30,10 @@
+ //   - the janitor drops a session whose download never arrived, or which
+ //     is stuck on a missing seq while later packets wait, after the
+ //     server's sessionTimeout.
++// maxPreAuthWaiters bounds how many unauthenticated packet-up POST requests
++// may park waiting for VLESS authentication on a single session.
++const maxPreAuthWaiters = 16
++
+ type serverSession struct {
+ 	server  *Server
+ 	id      string
+@@ -53,6 +57,9 @@
+ 	streaming           bool
+ 	streamOne           bool
+ 	handshakeDone       bool
++	authenticated       bool
++	authDone            chan struct{}
++	preAuthWaiters      int
+ 	preHandshakeTracked bool
+ 	preHandshakeSource  string
+ 	bypassInFlight      bool
+@@ -69,6 +76,7 @@
+ 		id:         id,
+ 		created:    timeNow(),
+ 		done:       make(chan struct{}),
++		authDone:   make(chan struct{}),
+ 		maxPackets: server.maxBufferedPosts,
+ 		maxBytes:   server.maxBufferedBytes,
+ 	}
+@@ -219,7 +227,7 @@
+ func (s *serverSession) claimGlobalBypass(seq uint64) (func(), bool) {
+ 	s.access.Lock()
+ 	defer s.access.Unlock()
+-	if s.closed || !s.handshakeDone || s.buffered == 0 || seq != s.nextSeq || s.bypassInFlight {
++	if s.closed || !s.authenticated || s.buffered == 0 || seq != s.nextSeq || s.bypassInFlight {
+ 		return nil, false
+ 	}
+ 	if _, dup := s.packets[seq]; dup {
+@@ -330,6 +338,22 @@
+ 	s.cond.Broadcast()
+ }
+ 
++// isClosed reports whether the session has been closed.
++func (s *serverSession) isClosed() bool {
++	s.access.Lock()
++	closed := s.closed
++	s.access.Unlock()
++	return closed
++}
++
++// isAuthenticated reports whether the inbound authenticated this session.
++func (s *serverSession) isAuthenticated() bool {
++	s.access.Lock()
++	authed := s.authenticated
++	s.access.Unlock()
++	return authed
++}
++
+ // isHandshakeDone reports whether the inbound finished its handshake (see
+ // markHandshakeDone).
+ func (s *serverSession) isHandshakeDone() bool {
+@@ -339,13 +363,64 @@
+ 	return done
+ }
+ 
+-// markHandshakeDone records that the inbound finished its handshake: either
+-// handler.NewConnectionEx returned (authenticated and routed, or rejected),
+-// the inbound reported handshake success via HandshakeSuccess(), or the
+-// inbound wrote downstream while still inside NewConnectionEx. The latter two
+-// signals let long-lived handlers (VLESS/VMess mux.cool / XUDP, sing-mux),
+-// which only return when the whole mux session ends, leave the pre-handshake
+-// state once authenticated.
++// markAuthenticated records that the inbound authenticated this session (via
++// HandshakeSuccess, a downstream write, or NewConnectionEx returning while the
++// session is still open), releases its pre-handshake slot, and wakes any
++// packet-up uploads waiting to respond.
++func (s *serverSession) markAuthenticated() {
++	s.access.Lock()
++	if s.closed {
++		s.access.Unlock()
++		return
++	}
++	alreadyHandshake := s.handshakeDone
++	s.handshakeDone = true
++	if !s.authenticated {
++		s.authenticated = true
++		close(s.authDone)
++	}
++	s.access.Unlock()
++	if !alreadyHandshake {
++		s.server.finishPreHandshake(s)
++	}
++}
++
++// waitAuthenticated parks an unauthenticated packet-up POST until the paired
++// download's inbound authenticates the session (returning true) or the session
++// closes, ctx cancels, or the per-session waiter cap is reached (returning
++// false). Already-authenticated sessions return true immediately.
++func (s *serverSession) waitAuthenticated(ctx context.Context) bool {
++	s.access.Lock()
++	if s.authenticated {
++		s.access.Unlock()
++		return true
++	}
++	if s.closed || s.preAuthWaiters >= maxPreAuthWaiters {
++		s.access.Unlock()
++		return false
++	}
++	s.preAuthWaiters++
++	s.access.Unlock()
++
++	defer func() {
++		s.access.Lock()
++		s.preAuthWaiters--
++		s.access.Unlock()
++	}()
++
++	select {
++	case <-s.authDone:
++		return true
++	case <-s.done:
++		return s.isAuthenticated()
++	case <-ctx.Done():
++		return false
++	}
++}
++
++// markHandshakeDone records that the inbound finished its handshake (either
++// authenticated or rejected) and frees its pre-handshake slot without marking
++// a closed session authenticated.
+ func (s *serverSession) markHandshakeDone() {
+ 	s.access.Lock()
+ 	already := s.handshakeDone || s.closed
+@@ -418,6 +493,7 @@
+ 	writeAccess      sync.Mutex
+ 	writeClosed      bool
+ 	wroteDownstream  bool
++	headersSent      bool
+ 	controllerAccess sync.Mutex
+ 	finished         bool
+ 	done             chan struct{}
+@@ -449,16 +525,59 @@
+ // (VLESS/VMess CommandMux / XUDP, sing-mux) leave the pre-handshake state as
+ // soon as authentication succeeds, even before any downstream bytes are sent.
+ func (c *serverConn) HandshakeSuccess() error {
+-	c.session.markHandshakeDone()
++	c.session.markAuthenticated()
++	if !c.session.streamOne {
++		c.acknowledgeDownload()
++	}
+ 	return nil
+ }
+ 
++// prepareHeadersLocked sets authenticated downlink headers before the first
++// status or body write. Caller must hold c.writeAccess.
++func (c *serverConn) prepareHeadersLocked() {
++	if c.headersSent {
++		return
++	}
++	c.headersSent = true
++	c.session.server.writeResponsePadding(c.writer)
++	c.session.server.setDownlinkHeaders(c.writer)
++}
++
++// acknowledgeDownload commits HTTP 200 and downlink headers on an
++// authenticated split download so the client and any intermediate proxy see
++// the response even before the first downstream payload byte arrives.
++func (c *serverConn) acknowledgeDownload() {
++	c.writeAccess.Lock()
++	defer c.writeAccess.Unlock()
++	if c.writeClosed || c.headersSent {
++		return
++	}
++	select {
++	case <-c.done:
++		return
++	case <-c.session.done:
++		return
++	default:
++	}
++	c.prepareHeadersLocked()
++	c.writer.WriteHeader(http.StatusOK)
++	c.flusher.Flush()
++}
++
++func (c *serverConn) hasSentHeaders() bool {
++	c.writeAccess.Lock()
++	sent := c.headersSent
++	c.writeAccess.Unlock()
++	return sent
++}
++
+ func (c *serverConn) Write(b []byte) (int, error) {
+ 	c.writeAccess.Lock()
+ 	defer c.writeAccess.Unlock()
+ 	if c.writeClosed {
+ 		return 0, io.ErrClosedPipe
+ 	}
++	c.prepareHeadersLocked()
+ 	n, err := c.writer.Write(b)
+ 	if err != nil {
+ 		return n, err
+@@ -469,7 +588,7 @@
+ 		// that keeps running for the whole session (mux) must not be
+ 		// dropped by the pre-handshake janitor.
+ 		c.wroteDownstream = true
+-		c.session.markHandshakeDone()
++		c.session.markAuthenticated()
+ 	}
+ 	return n, nil
+ }
+--- a/transport/v2rayxhttp/server_test.go
++++ b/transport/v2rayxhttp/server_test.go
+@@ -127,9 +127,51 @@
+ 	return got
+ }
+ 
++func assertPlainNotFound(t *testing.T, resp *http.Response, body []byte, isHead bool) {
++	t.Helper()
++	if resp.StatusCode != http.StatusNotFound {
++		t.Fatalf("status = %d, want 404", resp.StatusCode)
++	}
++	if got := resp.Header.Get("Content-Type"); got != "text/html; charset=utf-8" {
++		t.Fatalf("Content-Type = %q, want text/html; charset=utf-8", got)
++	}
++	for _, forbidden := range []string{
++		"X-Padding",
++		"X-Pad",
++		"Access-Control-Allow-Origin",
++		"Access-Control-Allow-Methods",
++		"Access-Control-Allow-Headers",
++		"Access-Control-Allow-Credentials",
++		"X-Accel-Buffering",
++		"Cache-Control",
++		"X-Content-Type-Options",
++	} {
++		if got := resp.Header.Get(forbidden); got != "" {
++			t.Fatalf("not-found response leaked header %s: %q", forbidden, got)
++		}
++	}
++	if strings.Contains(string(body), "404 page not found") {
++		t.Fatalf("body leaked Go default http.NotFound signature: %q", string(body))
++	}
++	if isHead {
++		if len(body) != 0 {
++			t.Fatalf("HEAD response had body %q", string(body))
++		}
++	} else if string(body) != notFoundBody {
++		t.Fatalf("body = %q, want %q", string(body), notFoundBody)
++	}
++}
++
+ func TestServerRejects(t *testing.T) {
++	// Empty or root "/" paths must be rejected to prevent exposing the whole origin.
++	for _, badPath := range []string{"", "/", "//", " / ", "/?x=1"} {
++		if _, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{Path: badPath}, nil, nil); err == nil {
++			t.Errorf("NewServer accepted empty/root path %q", badPath)
++		}
++	}
++
+ 	ts := newTestServer(t, option.V2RayXHTTPOptions{Host: "example.com"})
+-	bare := func(method, path, host, referer string) int {
++	bare := func(method, path, host, referer string) (*http.Response, []byte) {
+ 		request, _ := http.NewRequest(method, ts.http.URL+path, nil)
+ 		request.Host = host
+ 		if referer != "" {
+@@ -139,30 +181,31 @@
+ 		if err != nil {
+ 			t.Fatal(err)
+ 		}
++		body, _ := io.ReadAll(response.Body)
+ 		_ = response.Body.Close()
+-		return response.StatusCode
++		return response, body
+ 	}
+ 	pad := "https://example.com/xh/s?x_padding=" + strings.Repeat("0", 100)
+ 	cases := []struct {
+ 		name                        string
+ 		method, path, host, referer string
+-		want                        int
+ 	}{
+-		{"bad host", "GET", "/xh/s", "other.com", pad, http.StatusNotFound},
+-		{"bad path", "GET", "/nope/s", "example.com", pad, http.StatusNotFound},
+-		{"no padding", "GET", "/xh/s", "example.com", "", http.StatusBadRequest},
+-		{"short padding", "GET", "/xh/s", "example.com:443", "https://example.com/?x_padding=00", http.StatusBadRequest},
+-		{"stream-one bad host", "POST", "/xh/", "other.com", pad, http.StatusNotFound},
+-		{"stream-one bad path", "POST", "/nope/", "example.com", pad, http.StatusNotFound},
+-		{"stream-one no path slash", "POST", "/xh", "example.com", pad, http.StatusNotFound},
+-		{"stream-one no padding", "POST", "/xh/", "example.com", "", http.StatusBadRequest},
+-		{"stream-one short padding", "POST", "/xh/", "example.com:443", "https://example.com/?x_padding=00", http.StatusBadRequest},
+-		{"bad seq", "POST", "/xh/s/x1", "example.com", pad, http.StatusBadRequest},
++		{"bad host", "GET", "/xh/s", "other.com", pad},
++		{"bad path", "GET", "/nope/s", "example.com", pad},
++		{"no padding", "GET", "/xh/s", "example.com", ""},
++		{"short padding", "GET", "/xh/s", "example.com:443", "https://example.com/?x_padding=00"},
++		{"stream-one bad host", "POST", "/xh/", "other.com", pad},
++		{"stream-one bad path", "POST", "/nope/", "example.com", pad},
++		{"stream-one no path slash", "POST", "/xh", "example.com", pad},
++		{"stream-one no padding", "POST", "/xh/", "example.com", ""},
++		{"stream-one short padding", "POST", "/xh/", "example.com:443", "https://example.com/?x_padding=00"},
++		{"bad seq", "POST", "/xh/s/x1", "example.com", pad},
+ 	}
+ 	for _, c := range cases {
+-		if got := bare(c.method, c.path, c.host, c.referer); got != c.want {
+-			t.Errorf("%s: status %d, want %d", c.name, got, c.want)
+-		}
++		t.Run(c.name, func(t *testing.T) {
++			resp, body := bare(c.method, c.path, c.host, c.referer)
++			assertPlainNotFound(t, resp, body, c.method == http.MethodHead)
++		})
+ 	}
+ 	if n := ts.SessionCount(); n != 0 {
+ 		t.Errorf("rejected requests left %d sessions", n)
+@@ -182,33 +225,49 @@
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
++	body, _ := io.ReadAll(resp.Body)
+ 	_ = resp.Body.Close()
+-	if resp.StatusCode != http.StatusBadRequest {
+-		t.Errorf("stream-one obfs short padding: %d, want 400", resp.StatusCode)
+-	}
++	assertPlainNotFound(t, resp, body, false)
+ 	if n := obfs.SessionCount(); n != 0 {
+ 		t.Errorf("obfs rejected request left %d sessions", n)
+ 	}
++
++	// Non-path placement must not match sibling prefixes like /xh-sibling.
++	qts := newTestServer(t, option.V2RayXHTTPOptions{
++		Path:             "/xh",
++		SessionPlacement: placementQuery,
++		SeqPlacement:     placementQuery,
++	})
++	qReq, _ := http.NewRequest(http.MethodPost, qts.http.URL+"/xh-sibling?x_session=s&x_seq=0", bytes.NewReader([]byte("x")))
++	qReq.Header.Set("Referer", qts.http.URL+"/xh?x_padding="+strings.Repeat("0", 120))
++	qResp, err := qts.http.Client().Do(qReq)
++	if err != nil {
++		t.Fatal(err)
++	}
++	qBody, _ := io.ReadAll(qResp.Body)
++	_ = qResp.Body.Close()
++	assertPlainNotFound(t, qResp, qBody, false)
+ }
+ 
+ func TestServerModeRestriction(t *testing.T) {
+ 	packet := newTestServer(t, option.V2RayXHTTPOptions{Mode: modePacketUp})
+-	if got := packet.status(t, http.MethodPost, "/xh/a", []byte("x")); got != http.StatusBadRequest {
+-		t.Errorf("stream-up on a packet-up server: %d", got)
++	if got := packet.status(t, http.MethodPost, "/xh/a", []byte("x")); got != http.StatusNotFound {
++		t.Errorf("stream-up on a packet-up server: %d, want 404", got)
+ 	}
+-	if got := packet.status(t, http.MethodPost, "/xh/", []byte("x")); got != http.StatusBadRequest {
+-		t.Errorf("stream-one on a packet-up server: %d", got)
++	if got := packet.status(t, http.MethodPost, "/xh/", []byte("x")); got != http.StatusNotFound {
++		t.Errorf("stream-one on a packet-up server: %d, want 404", got)
+ 	}
+ 
+ 	stream := newTestServer(t, option.V2RayXHTTPOptions{Mode: modeStreamUp})
+-	if got := stream.status(t, http.MethodPost, "/xh/a/0", []byte("x")); got != http.StatusBadRequest {
+-		t.Errorf("packet-up on a stream-up server: %d", got)
++	if got := stream.status(t, http.MethodPost, "/xh/a/0", []byte("x")); got != http.StatusNotFound {
++		t.Errorf("packet-up on a stream-up server: %d, want 404", got)
+ 	}
+-	// Mirrors Xray v26.11.9: stream-up server accepts stream-one requests.
++	// stream-up server accepts authenticated stream-one requests.
+ 	streamDone := make(chan bool, 1)
+ 	go func() {
+ 		select {
+ 		case conn := <-stream.handler.conns:
++			_, _ = conn.Write([]byte("ok"))
+ 			_ = conn.Close()
+ 			streamDone <- true
+ 		case <-time.After(2 * time.Second):
+@@ -226,19 +285,20 @@
+ 	_ = streamResp.Body.Close()
+ 
+ 	one := newTestServer(t, option.V2RayXHTTPOptions{Mode: modeStreamOne})
+-	if got := one.status(t, http.MethodPost, "/xh/a", []byte("x")); got != http.StatusBadRequest {
+-		t.Errorf("stream-up on a stream-one server: %d", got)
++	if got := one.status(t, http.MethodPost, "/xh/a", []byte("x")); got != http.StatusNotFound {
++		t.Errorf("stream-up on a stream-one server: %d, want 404", got)
+ 	}
+-	if got := one.status(t, http.MethodPost, "/xh/a/0", []byte("x")); got != http.StatusBadRequest {
+-		t.Errorf("packet-up on a stream-one server: %d", got)
++	if got := one.status(t, http.MethodPost, "/xh/a/0", []byte("x")); got != http.StatusNotFound {
++		t.Errorf("packet-up on a stream-one server: %d, want 404", got)
+ 	}
+-	if got := one.status(t, http.MethodGet, "/xh/a", nil); got != http.StatusBadRequest {
+-		t.Errorf("download on a stream-one server: %d", got)
++	if got := one.status(t, http.MethodGet, "/xh/a", nil); got != http.StatusNotFound {
++		t.Errorf("download on a stream-one server: %d, want 404", got)
+ 	}
+ 	oneDone := make(chan bool, 1)
+ 	go func() {
+ 		select {
+ 		case conn := <-one.handler.conns:
++			_, _ = conn.Write([]byte("ok"))
+ 			_ = conn.Close()
+ 			oneDone <- true
+ 		case <-time.After(2 * time.Second):
+@@ -256,21 +316,39 @@
+ 	_ = oneResp.Body.Close()
+ 	waitFor(t, "stream-one session removed", func() bool { return one.SessionCount() == 0 })
+ 
+-	if _, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{Mode: "bogus"}, nil, nil); err == nil {
++	if _, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{Path: "/xh", Mode: "bogus"}, nil, nil); err == nil {
+ 		t.Error("unknown mode server accepted")
+ 	}
+ }
+ 
+ // TestServerPacketReorder sends packets out of order, with a duplicate, and
+-// before the download exists.
++// arriving before the download exists.
+ func TestServerPacketReorder(t *testing.T) {
+ 	ts := newTestServer(t, option.V2RayXHTTPOptions{})
++	earlyStatus := make(chan int, 2)
+ 	for _, seq := range []int{2, 0} {
+-		if got := ts.status(t, http.MethodPost, "/xh/s1/"+strconv.Itoa(seq), []byte{byte('a' + seq)}); got != http.StatusOK {
+-			t.Fatalf("seq %d: %d", seq, got)
+-		}
++		seq := seq
++		go func() {
++			earlyStatus <- ts.status(t, http.MethodPost, "/xh/s1/"+strconv.Itoa(seq), []byte{byte('a' + seq)})
++		}()
+ 	}
++	waitFor(t, "early packets buffered", func() bool {
++		ts.access.Lock()
++		s := ts.sessions["s1"]
++		ts.access.Unlock()
++		if s == nil {
++			return false
++		}
++		s.access.Lock()
++		defer s.access.Unlock()
++		return len(s.packets) == 2
++	})
+ 	conn, response := ts.openDownload(t, "s1")
++	for range 2 {
++		if got := <-earlyStatus; got != http.StatusOK {
++			t.Fatalf("early packet status = %d, want 200", got)
++		}
++	}
+ 	for _, seq := range []int{1, 0, 3} {
+ 		if got := ts.status(t, http.MethodPost, "/xh/s1/"+strconv.Itoa(seq), []byte{byte('a' + seq)}); got != http.StatusOK {
+ 			t.Fatalf("seq %d: %d", seq, got)
+@@ -287,12 +365,15 @@
+ 	if _, err := io.ReadFull(response.Body, got); err != nil || string(got) != "down" {
+ 		t.Fatalf("download read %q %v", got, err)
+ 	}
+-	if response.Header.Get("X-Padding") == "" || response.Header.Get("Content-Type") != "text/event-stream" {
++	if response.Header.Get("Content-Type") != "text/event-stream" {
+ 		t.Errorf("download headers: %v", response.Header)
+ 	}
+-	// A second download for the same session is refused.
+-	if got := ts.status(t, http.MethodGet, "/xh/s1", nil); got != http.StatusConflict {
+-		t.Errorf("duplicate download: %d", got)
++	if response.Header.Get("X-Padding") != "" || response.Header.Get("Access-Control-Allow-Origin") != "" {
++		t.Errorf("default response leaked X-Padding or CORS: %v", response.Header)
++	}
++	// A second download for the same session is refused as plain 404.
++	if got := ts.status(t, http.MethodGet, "/xh/s1", nil); got != http.StatusNotFound {
++		t.Errorf("duplicate download: %d, want 404", got)
+ 	}
+ 	_ = conn.Close()
+ 	waitFor(t, "session removed", func() bool { return ts.SessionCount() == 0 })
+@@ -321,20 +402,21 @@
+ 
+ func TestServerTooLargePost(t *testing.T) {
+ 	ts := newTestServer(t, option.V2RayXHTTPOptions{ScMaxEachPostBytes: "100"})
+-	if got := ts.status(t, http.MethodPost, "/xh/s/0", make([]byte, 101)); got != http.StatusRequestEntityTooLarge {
+-		t.Errorf("oversized post: %d", got)
++	if got := ts.status(t, http.MethodPost, "/xh/s/0", make([]byte, 101)); got != http.StatusNotFound {
++		t.Errorf("oversized post: %d, want 404", got)
+ 	}
+ }
+ 
+ func TestServerMaxSessions(t *testing.T) {
+ 	ts := newTestServer(t, option.V2RayXHTTPOptions{ServerMaxSessions: 2})
+ 	for i := 0; i < 2; i++ {
++		_, _ = ts.openDownload(t, "s"+strconv.Itoa(i))
+ 		if got := ts.status(t, http.MethodPost, "/xh/s"+strconv.Itoa(i)+"/0", []byte("x")); got != http.StatusOK {
+ 			t.Fatalf("session %d: %d", i, got)
+ 		}
+ 	}
+-	if got := ts.status(t, http.MethodPost, "/xh/s9/0", []byte("x")); got != http.StatusServiceUnavailable {
+-		t.Errorf("third session: %d, want 503", got)
++	if got := ts.status(t, http.MethodPost, "/xh/s9/0", []byte("x")); got != http.StatusNotFound {
++		t.Errorf("third session: %d, want 404", got)
+ 	}
+ 	// An existing session still takes packets.
+ 	if got := ts.status(t, http.MethodPost, "/xh/s0/1", []byte("x")); got != http.StatusOK {
+@@ -347,6 +429,7 @@
+ // and draining releases the waiter.
+ func TestServerBufferBackpressure(t *testing.T) {
+ 	ts := newTestServer(t, option.V2RayXHTTPOptions{ServerMaxBufferedBytes: 1000, ScMaxEachPostBytes: "1000"})
++	conn, _ := ts.openDownload(t, "b")
+ 	if got := ts.status(t, http.MethodPost, "/xh/b/1", make([]byte, 1000)); got != http.StatusOK {
+ 		t.Fatalf("seq 1: %d", got)
+ 	}
+@@ -360,7 +443,6 @@
+ 	if got := ts.status(t, http.MethodPost, "/xh/b/0", make([]byte, 1000)); got != http.StatusOK {
+ 		t.Fatalf("next seq over the limit: %d", got)
+ 	}
+-	conn, _ := ts.openDownload(t, "b")
+ 	readN(t, conn, 2010)
+ 	select {
+ 	case got := <-blocked:
+@@ -396,9 +478,9 @@
+ 
+ func TestServerSessionGC(t *testing.T) {
+ 	ts := newTestServer(t, option.V2RayXHTTPOptions{ServerSessionTimeout: badoption.Duration(200 * time.Millisecond)})
+-	// No download ever arrives.
+-	if got := ts.status(t, http.MethodPost, "/xh/orphan/0", []byte("x")); got != http.StatusOK {
+-		t.Fatal(got)
++	// No download ever arrives: unauthenticated packet-up must time out as 404.
++	if got := ts.status(t, http.MethodPost, "/xh/orphan/0", []byte("x")); got != http.StatusNotFound {
++		t.Fatalf("orphan packet-up status = %d, want 404", got)
+ 	}
+ 	waitFor(t, "orphan session dropped", func() bool { return ts.SessionCount() == 0 })
+ 
+@@ -458,9 +540,9 @@
+ 	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+ 		t.Fatalf("after the body ended: %v, want EOF", err)
+ 	}
+-	// A packet on a stream-up session is refused.
+-	if got := ts.status(t, http.MethodPost, "/xh/st/0", []byte("x")); got != http.StatusInternalServerError {
+-		t.Errorf("packet on stream session: %d", got)
++	// A packet on a stream-up session is refused as plain 404.
++	if got := ts.status(t, http.MethodPost, "/xh/st/0", []byte("x")); got != http.StatusNotFound {
++		t.Errorf("packet on stream session: %d, want 404", got)
+ 	}
+ 	_ = conn.Close()
+ 	wg.Wait()
+@@ -550,9 +632,12 @@
+ 			if resp.StatusCode != http.StatusOK {
+ 				t.Fatalf("status = %d, want 200", resp.StatusCode)
+ 			}
+-			if resp.Header.Get("X-Padding") == "" || resp.Header.Get("Content-Type") != "text/event-stream" {
++			if resp.Header.Get("Content-Type") != "text/event-stream" {
+ 				t.Fatalf("headers = %v", resp.Header)
+ 			}
++			if resp.Header.Get("X-Padding") != "" || resp.Header.Get("Access-Control-Allow-Origin") != "" {
++				t.Fatalf("default stream-one response leaked X-Padding or CORS: %v", resp.Header)
++			}
+ 			gotDown, err := io.ReadAll(resp.Body)
+ 			if err != nil {
+ 				t.Fatalf("client ReadAll: %v", err)
+@@ -580,8 +665,8 @@
+ 			}
+ 		}()
+ 		srvConn := <-ts.handler.conns
+-		if got := ts.status(t, http.MethodPost, "/xh/", []byte("x")); got != http.StatusServiceUnavailable {
+-			t.Fatalf("second stream-one session status = %d, want 503", got)
++		if got := ts.status(t, http.MethodPost, "/xh/", []byte("x")); got != http.StatusNotFound {
++			t.Fatalf("second stream-one session status = %d, want 404", got)
+ 		}
+ 		_ = srvConn.Close()
+ 		_ = writer.Close()
+@@ -1068,22 +1153,52 @@
+ 
+ 		// At maxSessions=16, pre-handshake sessions must be capped well below 16
+ 		// (e.g. 4 = 25%) so unauthenticated probes cannot exhaust all 16 slots.
+-		accepted := 0
++		// Launch pre-handshake download GETs concurrently; once the cap is full,
++		// the next request is rejected immediately with plain 404.
++		preCtx, preCancel := context.WithCancel(context.Background())
++		t.Cleanup(preCancel)
+ 		rejected := false
++		accepted := 0
+ 		for i := 0; i < 16; i++ {
+-			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/xh/pre-"+strconv.Itoa(i)+"/0", bytes.NewReader([]byte("x")))
++			id := "pre-" + strconv.Itoa(i)
++			before := server.SessionCount()
++			req, _ := http.NewRequestWithContext(preCtx, http.MethodGet, ts.URL+"/xh/"+id, nil)
+ 			req.Header.Set("Referer", ts.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
+-			resp, err := ts.Client().Do(req)
+-			if err != nil {
+-				t.Fatal(err)
++			done := make(chan int, 1)
++			go func() {
++				resp, err := ts.Client().Do(req)
++				if err != nil {
++					return
++				}
++				_, _ = io.Copy(io.Discard, resp.Body)
++				_ = resp.Body.Close()
++				done <- resp.StatusCode
++			}()
++			deadline := time.Now().Add(500 * time.Millisecond)
++			admitted := false
++			for time.Now().Before(deadline) {
++				select {
++				case code := <-done:
++					if code != http.StatusNotFound {
++						t.Fatalf("rejected pre-handshake probe status = %d, want 404", code)
++					}
++					rejected = true
++				default:
++				}
++				if rejected {
++					break
++				}
++				if server.SessionCount() > before {
++					admitted = true
++					break
++				}
++				time.Sleep(5 * time.Millisecond)
+ 			}
+-			_ = resp.Body.Close()
+-			if resp.StatusCode == http.StatusServiceUnavailable {
+-				rejected = true
++			if rejected {
+ 				break
+ 			}
+-			if resp.StatusCode != http.StatusOK {
+-				t.Fatalf("unexpected status %d", resp.StatusCode)
++			if !admitted {
++				t.Fatalf("probe %d neither admitted nor rejected", i)
+ 			}
+ 			accepted++
+ 		}
+@@ -1237,8 +1352,7 @@
+ 		pad := strings.Repeat("0", 150)
+ 
+ 		// 1. One completed request, then idle connection with 0 active streams -> closed after IdleTimeout.
+-		req, _ := http.NewRequest(http.MethodPost, baseURL+"/xh/s1/0", bytes.NewReader([]byte("x")))
+-		req.Header.Set("Referer", baseURL+"/xh/?x_padding="+pad)
++		req, _ := http.NewRequest(http.MethodGet, baseURL+"/nonexistent", nil)
+ 		resp, err := client.Do(req)
+ 		if err != nil {
+ 			t.Fatal(err)
+@@ -1281,7 +1395,7 @@
+ 		t.Cleanup(func() { streamUpWriteTimeout = origTimeout })
+ 
+ 		rw := newBlockingDeadlineWriter()
+-		guard := newResponseGuard(rw)
++		guard := newResponseGuard(nil, rw)
+ 		done := make(chan bool, 1)
+ 		go func() {
+ 			done <- guard.write([]byte("XXXX"))
+@@ -1345,263 +1459,249 @@
+ 	return len(p), nil
+ }
+ 
+-func TestServerXrayProbingParity(t *testing.T) {
+-	ts := newTestServer(t, option.V2RayXHTTPOptions{Mode: modeAuto})
++// TestServerProbingResistance verifies that unauthenticated and malformed
++// requests return the exact same plain HTML 404 response as a wrong path, with
++// zero transport headers and no early 200 OK before authentication.
++func TestServerProbingResistance(t *testing.T) {
++	// Use a handler that always rejects authentication by closing conn.
++	rejectHandler := funcHandler(func(ctx context.Context, conn net.Conn) {
++		buf := make([]byte, 16)
++		_, _ = conn.Read(buf)
++		_ = conn.Close()
++	})
++	server, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{
++		Path:                 "/xh",
++		Mode:                 modeAuto,
++		ServerSessionTimeout: badoption.Duration(200 * time.Millisecond),
++	}, nil, rejectHandler)
++	if err != nil {
++		t.Fatal(err)
++	}
++	server.janitorOnce.Do(func() { go server.janitor() })
++	ts := httptest.NewUnstartedServer(server)
++	ts.EnableHTTP2 = true
++	ts.StartTLS()
++	t.Cleanup(func() {
++		ts.Close()
++		_ = server.Close()
++	})
++
+ 	pad := strings.Repeat("0", 150)
+-	ref := ts.http.URL + "/xh/?x_padding=" + pad
++	ref := ts.URL + "/xh/?x_padding=" + pad
+ 
+-	// Methods accepted by Xray v26.11.9 on stream-one and stream-up.
+-	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodHead, http.MethodOptions, http.MethodGet} {
+-		req, _ := http.NewRequest(method, ts.http.URL+"/xh/", bytes.NewReader(nil))
+-		req.Header.Set("Referer", ref)
+-		respCh := make(chan *http.Response, 1)
+-		errCh := make(chan error, 1)
+-		go func() {
+-			r, err := ts.http.Client().Do(req)
+-			if err != nil {
+-				errCh <- err
+-				return
+-			}
+-			respCh <- r
+-		}()
+-		select {
+-		case c := <-ts.handler.conns:
+-			_ = c.Close()
+-		case <-time.After(300 * time.Millisecond):
++	// Baseline: a completely wrong path.
++	doProbe := func(method, target string, body io.Reader, headers map[string]string) (*http.Response, []byte) {
++		req, err := http.NewRequest(method, ts.URL+target, body)
++		if err != nil {
++			t.Fatal(err)
+ 		}
+-		var resp *http.Response
+-		select {
+-		case resp = <-respCh:
+-		case err := <-errCh:
+-			t.Fatalf("%s /xh/: %v", method, err)
+-		case <-time.After(2 * time.Second):
+-			t.Fatalf("%s /xh/: timed out", method)
++		for k, v := range headers {
++			req.Header.Set(k, v)
+ 		}
+-		_, _ = io.Copy(io.Discard, resp.Body)
+-		_ = resp.Body.Close()
+-		if resp.StatusCode != http.StatusOK {
+-			t.Errorf("%s /xh/: status %d, want 200 (Xray parity)", method, resp.StatusCode)
++		resp, err := ts.Client().Do(req)
++		if err != nil {
++			t.Fatalf("%s %s: %v", method, target, err)
+ 		}
++		data, _ := io.ReadAll(resp.Body)
++		_ = resp.Body.Close()
++		return resp, data
+ 	}
+ 
+-	// Double-slash paths treated as stream-one by Xray v26.11.9.
+-	for _, p := range []string{"/xh//", "/xh//0", "/xh//sess"} {
+-		for _, method := range []string{http.MethodPost, http.MethodGet} {
+-			req, _ := http.NewRequest(method, ts.http.URL+p, bytes.NewReader(nil))
+-			req.Header.Set("Referer", ref)
+-			respCh := make(chan *http.Response, 1)
+-			errCh := make(chan error, 1)
+-			go func() {
+-				r, err := ts.http.Client().Do(req)
+-				if err != nil {
+-					errCh <- err
+-					return
+-				}
+-				respCh <- r
+-			}()
+-			select {
+-			case c := <-ts.handler.conns:
+-				_ = c.Close()
+-			case <-time.After(300 * time.Millisecond):
+-			}
+-			var resp *http.Response
+-			select {
+-			case resp = <-respCh:
+-			case err := <-errCh:
+-				t.Fatalf("%s %s: %v", method, p, err)
+-			case <-time.After(2 * time.Second):
+-				t.Fatalf("%s %s: timed out", method, p)
+-			}
+-			_, _ = io.Copy(io.Discard, resp.Body)
+-			_ = resp.Body.Close()
+-			if resp.StatusCode != http.StatusOK {
+-				t.Errorf("%s %s: status %d, want 200 (Xray parity)", method, p, resp.StatusCode)
+-			}
++	baseResp, baseBody := doProbe(http.MethodGet, "/definitely-wrong-path", nil, nil)
++	assertPlainNotFound(t, baseResp, baseBody, false)
++
++	assertSameAsWrongPath := func(t *testing.T, method, target string, body io.Reader, headers map[string]string) {
++		t.Helper()
++		resp, data := doProbe(method, target, body, headers)
++		assertPlainNotFound(t, resp, data, method == http.MethodHead)
++		if resp.Header.Get("Content-Type") != baseResp.Header.Get("Content-Type") {
++			t.Fatalf("Content-Type = %q, want %q", resp.Header.Get("Content-Type"), baseResp.Header.Get("Content-Type"))
++		}
++		if method != http.MethodHead && !bytes.Equal(data, baseBody) {
++			t.Fatalf("body = %q, want %q", data, baseBody)
+ 		}
+ 	}
+ 
+-	// Invalid Referer fallback in non-obfs mode (matches Xray v26.11.9).
+-	for _, tc := range []struct {
+-		name    string
+-		target  string
+-		headers map[string]string
+-		want    int
+-	}{
+-		{"malformed-ref+query", "/xh/?x_padding=" + pad, map[string]string{"Referer": "http://[::1"}, http.StatusOK},
+-		{"malformed-ref+cookie", "/xh/", map[string]string{"Referer": "http://[::1", "Cookie": "x_padding=" + pad}, http.StatusOK},
+-		{"malformed-ref+xpadhdr", "/xh/", map[string]string{"Referer": "http://[::1", "X-Padding": pad}, http.StatusBadRequest},
+-		{"valid-ref-nopad+query", "/xh/?x_padding=" + pad, map[string]string{"Referer": "http://example.com/"}, http.StatusBadRequest},
+-		{"empty-ref+cookie", "/xh/", map[string]string{"Cookie": "x_padding=" + pad}, http.StatusBadRequest},
+-	} {
+-		req, _ := http.NewRequest(http.MethodPost, ts.http.URL+tc.target, bytes.NewReader(nil))
+-		for k, v := range tc.headers {
+-			req.Header.Set(k, v)
++	t.Run("cors-preflight-rejected-as-404", func(t *testing.T) {
++		assertSameAsWrongPath(t, http.MethodOptions, "/xh/", nil, map[string]string{
++			"Origin":                        "https://prober.example",
++			"Access-Control-Request-Method": "POST",
++		})
++		assertSameAsWrongPath(t, http.MethodOptions, "/xh/", nil, map[string]string{
++			"Origin":                        "https://prober.example",
++			"Access-Control-Request-Method": "POST",
++			"Referer":                       ref,
++		})
++	})
++
++	t.Run("empty-session-and-double-slash-probes", func(t *testing.T) {
++		for _, tc := range []struct {
++			method string
++			path   string
++		}{
++			{http.MethodGet, "/xh/"},
++			{http.MethodHead, "/xh/"},
++			{http.MethodPost, "/xh//"},
++			{http.MethodPost, "/xh//0"},
++			{http.MethodPost, "/xh//sess"},
++			{http.MethodGet, "/xh//"},
++			{http.MethodGet, "/xh//0"},
++			{http.MethodHead, "/xh/sess"},
++			{http.MethodHead, "/xh/sess/0"},
++		} {
++			assertSameAsWrongPath(t, tc.method, tc.path, nil, map[string]string{"Referer": ref})
+ 		}
+-		respCh := make(chan *http.Response, 1)
++	})
++
++	t.Run("malformed-referer-no-fallback", func(t *testing.T) {
++		for _, tc := range []struct {
++			name    string
++			target  string
++			headers map[string]string
++		}{
++			{"malformed-ref+query", "/xh/?x_padding=" + pad, map[string]string{"Referer": "http://[::1"}},
++			{"malformed-ref+cookie", "/xh/", map[string]string{"Referer": "http://[::1", "Cookie": "x_padding=" + pad}},
++			{"malformed-ref+xpadhdr", "/xh/", map[string]string{"Referer": "http://[::1", "X-Padding": pad}},
++			{"valid-ref-nopad+query", "/xh/?x_padding=" + pad, map[string]string{"Referer": "http://example.com/"}},
++			{"empty-ref+cookie", "/xh/", map[string]string{"Cookie": "x_padding=" + pad}},
++		} {
++			t.Run(tc.name, func(t *testing.T) {
++				assertSameAsWrongPath(t, http.MethodPost, tc.target, strings.NewReader("bogus"), tc.headers)
++			})
++		}
++	})
++
++	t.Run("unauthenticated-stream-one-returns-404", func(t *testing.T) {
++		assertSameAsWrongPath(t, http.MethodPost, "/xh/", strings.NewReader("not-valid-vless"), map[string]string{"Referer": ref})
++	})
++
++	t.Run("unauthenticated-download-and-packet-up-return-404", func(t *testing.T) {
++		dlCh := make(chan struct {
++			resp *http.Response
++			body []byte
++		}, 1)
+ 		go func() {
+-			r, err := ts.http.Client().Do(req)
+-			if err == nil {
+-				respCh <- r
+-			}
++			r, b := doProbe(http.MethodGet, "/xh/unauth-pkt", nil, map[string]string{"Referer": ref})
++			dlCh <- struct {
++				resp *http.Response
++				body []byte
++			}{r, b}
+ 		}()
+-		if tc.want == http.StatusOK {
+-			select {
+-			case c := <-ts.handler.conns:
+-				_ = c.Close()
+-			case <-time.After(2 * time.Second):
+-				t.Fatalf("%s: no conn delivered", tc.name)
+-			}
+-		}
+-		resp := <-respCh
+-		_, _ = io.Copy(io.Discard, resp.Body)
+-		_ = resp.Body.Close()
+-		if resp.StatusCode != tc.want {
+-			t.Errorf("%s: status %d, want %d", tc.name, resp.StatusCode, tc.want)
+-		}
+-	}
++		waitFor(t, "unauth-pkt download waiting", func() bool { return server.SessionCount() == 1 })
++		// Duplicate download must also look identical to a wrong path (404, not 409).
++		assertSameAsWrongPath(t, http.MethodGet, "/xh/unauth-pkt", nil, map[string]string{"Referer": ref})
++		// Sending bogus packet-up payload fails auth; both POST and GET return plain 404.
++		assertSameAsWrongPath(t, http.MethodPost, "/xh/unauth-pkt/0", strings.NewReader("not-valid-vless"), map[string]string{"Referer": ref})
++		dl := <-dlCh
++		assertPlainNotFound(t, dl.resp, dl.body, false)
++		waitFor(t, "unauth-pkt cleaned", func() bool { return server.SessionCount() == 0 })
++	})
+ 
+-	// stream-up accepts non-GET HTTP methods (matches Xray v26.11.9).
+-	for i, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodHead, http.MethodOptions} {
+-		sid := "sup-" + strconv.Itoa(i)
+-		req, _ := http.NewRequest(method, ts.http.URL+"/xh/"+sid, bytes.NewReader(nil))
+-		req.Header.Set("Referer", ref)
+-		respCh := make(chan *http.Response, 1)
+-		errCh := make(chan error, 1)
++	t.Run("unauthenticated-download-and-stream-up-return-404", func(t *testing.T) {
++		dlCh := make(chan struct {
++			resp *http.Response
++			body []byte
++		}, 1)
+ 		go func() {
+-			r, err := ts.http.Client().Do(req)
+-			if err != nil {
+-				errCh <- err
+-				return
+-			}
+-			respCh <- r
++			r, b := doProbe(http.MethodGet, "/xh/unauth-su", nil, map[string]string{"Referer": ref})
++			dlCh <- struct {
++				resp *http.Response
++				body []byte
++			}{r, b}
+ 		}()
+-		waitFor(t, method+" stream-up session created", func() bool { return ts.SessionCount() == 1 })
+-		conn, dlResp := ts.openDownload(t, sid)
+-		_ = conn.Close()
+-		_ = dlResp.Body.Close()
+-		var resp *http.Response
+-		select {
+-		case resp = <-respCh:
+-		case err := <-errCh:
+-			t.Fatalf("%s stream-up: %v", method, err)
+-		case <-time.After(3 * time.Second):
+-			t.Fatalf("%s stream-up: timed out", method)
+-		}
+-		_, _ = io.Copy(io.Discard, resp.Body)
+-		_ = resp.Body.Close()
+-		if resp.StatusCode != http.StatusOK {
+-			t.Errorf("%s stream-up: status %d, want 200", method, resp.StatusCode)
+-		}
+-		waitFor(t, method+" stream-up session removed", func() bool { return ts.SessionCount() == 0 })
+-	}
++		waitFor(t, "unauth-su download waiting", func() bool { return server.SessionCount() == 1 })
++		assertSameAsWrongPath(t, http.MethodPost, "/xh/unauth-su", strings.NewReader("not-valid-vless"), map[string]string{"Referer": ref})
++		dl := <-dlCh
++		assertPlainNotFound(t, dl.resp, dl.body, false)
++		waitFor(t, "unauth-su cleaned", func() bool { return server.SessionCount() == 0 })
++	})
+ 
+-	// packet-up mode rejects <base>/, <base>//, <base>//0, and GET <base>/ (matches Xray v26.11.9).
+-	pktTS := newTestServer(t, option.V2RayXHTTPOptions{Mode: modePacketUp})
+-	for _, p := range []string{"/xh/", "/xh//", "/xh//0"} {
+-		for _, method := range []string{http.MethodPost, http.MethodGet} {
+-			req, _ := http.NewRequest(method, pktTS.http.URL+p, bytes.NewReader(nil))
+-			req.Header.Set("Referer", ref)
+-			resp, err := pktTS.http.Client().Do(req)
+-			if err != nil {
+-				t.Fatalf("packet-up %s %s: %v", method, p, err)
+-			}
+-			_ = resp.Body.Close()
+-			if resp.StatusCode != http.StatusBadRequest {
+-				t.Errorf("packet-up %s %s: status %d, want 400", method, p, resp.StatusCode)
+-			}
+-		}
+-	}
++	t.Run("standalone-unauthenticated-download-and-packet-up-timeout-as-404", func(t *testing.T) {
++		assertSameAsWrongPath(t, http.MethodGet, "/xh/alone-dl", nil, map[string]string{"Referer": ref})
++		assertSameAsWrongPath(t, http.MethodPost, "/xh/alone-pkt/0", strings.NewReader("bogus"), map[string]string{"Referer": ref})
++		waitFor(t, "standalone probes cleaned", func() bool { return server.SessionCount() == 0 })
++	})
+ 
+-	// No 200 OK before first downstream write on stream-one and stream-up,
+-	// while download GET returns 200 immediately (matches Xray v26.11.9).
+-	t.Run("no-200-before-data", func(t *testing.T) {
+-		pr, pw := io.Pipe()
++	t.Run("no-early-200-before-auth-on-any-mode", func(t *testing.T) {
++		hold := make(chan struct{})
++		holdServer, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{
++			Path: "/xh",
++			Mode: modeAuto,
++		}, nil, funcHandler(func(ctx context.Context, conn net.Conn) {
++			<-hold
++			_ = conn.Close()
++		}))
++		if err != nil {
++			t.Fatal(err)
++		}
++		holdTS := httptest.NewUnstartedServer(holdServer)
++		holdTS.EnableHTTP2 = true
++		holdTS.StartTLS()
+ 		t.Cleanup(func() {
+-			_ = pw.Close()
+-			select {
+-			case c := <-ts.handler.conns:
+-				_ = c.Close()
+-			default:
+-			}
++			close(hold)
++			_ = holdServer.Close()
++			holdTS.Close()
+ 		})
+-		req, _ := http.NewRequest(http.MethodPost, ts.http.URL+"/xh/", pr)
+-		req.Header.Set("Referer", ref)
+-		respCh := make(chan int, 1)
++		holdRef := holdTS.URL + "/xh/?x_padding=" + pad
++
++		// Download GET must NOT flush 200 before authentication.
++		dlCtx, dlCancel := context.WithCancel(context.Background())
++		t.Cleanup(dlCancel)
++		dlReq, _ := http.NewRequestWithContext(dlCtx, http.MethodGet, holdTS.URL+"/xh/early-check", nil)
++		dlReq.Header.Set("Referer", holdRef)
++		dlRespCh := make(chan int, 1)
+ 		go func() {
+-			r, err := ts.http.Client().Do(req)
+-			if err != nil {
+-				return
++			r, err := holdTS.Client().Do(dlReq)
++			if err == nil {
++				dlRespCh <- r.StatusCode
++				_, _ = io.Copy(io.Discard, r.Body)
++				_ = r.Body.Close()
+ 			}
+-			respCh <- r.StatusCode
+-			_, _ = io.Copy(io.Discard, r.Body)
+-			_ = r.Body.Close()
+ 		}()
+ 		select {
+-		case code := <-respCh:
+-			t.Fatalf("stream-one returned HTTP %d before first data (Xray withholds 200)", code)
+-		case <-time.After(200 * time.Millisecond):
++		case code := <-dlRespCh:
++			t.Fatalf("download GET returned HTTP %d before authentication", code)
++		case <-time.After(150 * time.Millisecond):
+ 		}
+-		select {
+-		case c := <-ts.handler.conns:
+-			_ = c.Close()
+-		case <-time.After(2 * time.Second):
+-			t.Fatal("handler did not receive stream-one conn")
+-		}
+-		_ = pw.Close()
+-		select {
+-		case code := <-respCh:
+-			if code != http.StatusOK {
+-				t.Fatalf("final status = %d, want 200", code)
++
++		// Stream-one POST must NOT flush 200 before authentication.
++		pr, pw := io.Pipe()
++		t.Cleanup(func() { _ = pw.Close() })
++		soReq, _ := http.NewRequest(http.MethodPost, holdTS.URL+"/xh/", pr)
++		soReq.Header.Set("Referer", holdRef)
++		soRespCh := make(chan int, 1)
++		go func() {
++			r, err := holdTS.Client().Do(soReq)
++			if err == nil {
++				soRespCh <- r.StatusCode
++				_, _ = io.Copy(io.Discard, r.Body)
++				_ = r.Body.Close()
+ 			}
+-		case <-time.After(2 * time.Second):
+-			t.Fatal("stream-one did not finish after close")
++		}()
++		select {
++		case code := <-soRespCh:
++			t.Fatalf("stream-one returned HTTP %d before authentication", code)
++		case <-time.After(150 * time.Millisecond):
+ 		}
+ 
+-		// stream-up POST also withholds 200 before data/EOF.
+-		suPR, suPW := io.Pipe()
+-		t.Cleanup(func() { _ = suPW.Close() })
+-		suReq, _ := http.NewRequest(http.MethodPost, ts.http.URL+"/xh/su-no200", suPR)
+-		suReq.Header.Set("Referer", ref)
+-		suRespCh := make(chan int, 1)
++		// Packet-up POST must NOT return 200 before authentication.
++		pktReq, _ := http.NewRequest(http.MethodPost, holdTS.URL+"/xh/early-pkt/0", strings.NewReader("bogus"))
++		pktReq.Header.Set("Referer", holdRef)
++		pktRespCh := make(chan int, 1)
+ 		go func() {
+-			r, err := ts.http.Client().Do(suReq)
+-			if err != nil {
+-				return
++			r, err := holdTS.Client().Do(pktReq)
++			if err == nil {
++				pktRespCh <- r.StatusCode
++				_, _ = io.Copy(io.Discard, r.Body)
++				_ = r.Body.Close()
+ 			}
+-			suRespCh <- r.StatusCode
+-			_, _ = io.Copy(io.Discard, r.Body)
+-			_ = r.Body.Close()
+ 		}()
+ 		select {
+-		case code := <-suRespCh:
+-			t.Fatalf("stream-up returned HTTP %d before first data (Xray withholds 200)", code)
+-		case <-time.After(200 * time.Millisecond):
+-		}
+-		// download GET returns 200 immediately (matches Xray).
+-		dlCtx, dlCancel := context.WithCancel(context.Background())
+-		t.Cleanup(dlCancel)
+-		dlReq, _ := http.NewRequestWithContext(dlCtx, http.MethodGet, ts.http.URL+"/xh/su-no200", nil)
+-		dlReq.Header.Set("Referer", ref)
+-		dlResp, err := ts.http.Client().Do(dlReq)
+-		if err != nil {
+-			t.Fatal(err)
++		case code := <-pktRespCh:
++			t.Fatalf("packet-up returned HTTP %d before authentication", code)
++		case <-time.After(150 * time.Millisecond):
+ 		}
+-		if dlResp.StatusCode != http.StatusOK {
+-			t.Fatalf("download GET status = %d, want 200", dlResp.StatusCode)
+-		}
+-		_ = dlResp.Body.Close()
+ 		dlCancel()
+-		c := <-ts.handler.conns
+-		_ = c.Close()
+-		_ = suPW.Close()
+-		select {
+-		case code := <-suRespCh:
+-			if code != http.StatusOK {
+-				t.Fatalf("stream-up final status = %d, want 200", code)
+-			}
+-		case <-time.After(2 * time.Second):
+-			t.Fatal("stream-up did not finish after close")
+-		}
+ 	})
+ }
+ 
+@@ -1632,13 +1732,13 @@
+ 			ServerMaxSessions: 2,
+ 		})
+ 		for i := 0; i < 2; i++ {
++			_, _ = ts.openDownload(t, "s"+strconv.Itoa(i))
+ 			if got := ts.status(t, http.MethodPost, "/xh/s"+strconv.Itoa(i)+"/0", []byte("x")); got != http.StatusOK {
+ 				t.Fatalf("seed session %d: %d", i, got)
+ 			}
+ 		}
+ 
+-		// Rejected by session limit: must not read the body. It stays below
+-		// sc_max_each_post_bytes, which is checked first and answers 413.
++		// Rejected by session limit: must not read the body and must return plain 404.
+ 		body := &countingBody{data: make([]byte, 512<<10)}
+ 		req := httptest.NewRequest(http.MethodPost, "https://example.com/xh/s99/0", body)
+ 		req.ContentLength = int64(len(body.data))
+@@ -1646,8 +1746,8 @@
+ 		req.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
+ 		rec := httptest.NewRecorder()
+ 		ts.ServeHTTP(rec, req)
+-		if rec.Code != http.StatusServiceUnavailable {
+-			t.Fatalf("over-session-limit status = %d, want 503", rec.Code)
++		if rec.Code != http.StatusNotFound {
++			t.Fatalf("over-session-limit status = %d, want 404", rec.Code)
+ 		}
+ 		if got := body.read.Load(); got != 0 {
+ 			t.Fatalf("read %d bytes from rejected packet-up request, want 0", got)
+@@ -1661,8 +1761,8 @@
+ 		badSeqReq.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
+ 		badSeqRec := httptest.NewRecorder()
+ 		ts.ServeHTTP(badSeqRec, badSeqReq)
+-		if badSeqRec.Code != http.StatusBadRequest {
+-			t.Fatalf("bad seq status = %d, want 400", badSeqRec.Code)
++		if badSeqRec.Code != http.StatusNotFound {
++			t.Fatalf("bad seq status = %d, want 404", badSeqRec.Code)
+ 		}
+ 		if got := badSeqBody.read.Load(); got != 0 {
+ 			t.Fatalf("read %d bytes on bad seq, want 0", got)
+@@ -1679,12 +1779,12 @@
+ 			ServerMaxBufferedBytes: 1000,
+ 			ScMaxEachPostBytes:     "1000",
+ 		})
+-		if got := ts.status(t, http.MethodPost, "/xh/ga/1", make([]byte, 1000)); got != http.StatusOK {
+-			t.Fatalf("ga seq 1: %d", got)
+-		}
+-		if got := ts.status(t, http.MethodPost, "/xh/gb/1", make([]byte, 1000)); got != http.StatusOK {
+-			t.Fatalf("gb seq 1: %d", got)
+-		}
++		// Fill global buffer with two unauthenticated early packets parked for auth.
++		earlyA := make(chan int, 1)
++		earlyB := make(chan int, 1)
++		go func() { earlyA <- ts.status(t, http.MethodPost, "/xh/ga/1", make([]byte, 1000)) }()
++		go func() { earlyB <- ts.status(t, http.MethodPost, "/xh/gb/1", make([]byte, 1000)) }()
++		waitFor(t, "global buffer filled", func() bool { return ts.globalBufferedBytes.Load() == 2000 })
+ 
+ 		// Global buffer is full (2000 bytes): new session upload is rejected
+ 		// without reading its body or leaking an unused session.
+@@ -1695,8 +1795,8 @@
+ 		overReq.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
+ 		overRec := httptest.NewRecorder()
+ 		ts.ServeHTTP(overRec, overReq)
+-		if overRec.Code != http.StatusServiceUnavailable {
+-			t.Fatalf("over global limit status = %d, want 503", overRec.Code)
++		if overRec.Code != http.StatusNotFound {
++			t.Fatalf("over global limit status = %d, want 404", overRec.Code)
+ 		}
+ 		if got := overBody.read.Load(); got != 0 {
+ 			t.Fatalf("read %d bytes over global limit, want 0", got)
+@@ -1712,27 +1812,24 @@
+ 		chunkedReq.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
+ 		chunkedRec := httptest.NewRecorder()
+ 		ts.ServeHTTP(chunkedRec, chunkedReq)
+-		if chunkedRec.Code != http.StatusServiceUnavailable {
+-			t.Fatalf("chunked over global limit status = %d, want 503", chunkedRec.Code)
++		if chunkedRec.Code != http.StatusNotFound {
++			t.Fatalf("chunked over global limit status = %d, want 404", chunkedRec.Code)
+ 		}
+ 		if got := ts.SessionCount(); got != 2 {
+ 			t.Fatalf("SessionCount after chunked reject = %d, want 2", got)
+ 		}
+ 
+-		// Unauthenticated (!handshakeDone) session must NOT bypass global buffer cap.
+-		if got := ts.status(t, http.MethodPost, "/xh/ga/0", make([]byte, 1000)); got != http.StatusServiceUnavailable {
+-			t.Fatalf("unauthenticated ga seq 0 status = %d, want 503", got)
++		// Unauthenticated (!authenticated) session must NOT bypass global buffer cap.
++		if got := ts.status(t, http.MethodPost, "/xh/ga/0", make([]byte, 1000)); got != http.StatusNotFound {
++			t.Fatalf("unauthenticated ga seq 0 status = %d, want 404", got)
+ 		}
+ 
+-		// Once ga has completed its handshake (download attached and handler returned),
+-		// its next expected seq gets single-flight bypass so it can drain and free global space.
++		// Once ga is authenticated, its next expected seq gets single-flight bypass
++		// so it can drain and free global space.
+ 		connA, _ := ts.openDownload(t, "ga")
+-		waitFor(t, "ga handshaken", func() bool {
+-			ts.access.Lock()
+-			s := ts.sessions["ga"]
+-			ts.access.Unlock()
+-			return s != nil && s.isHandshakeDone()
+-		})
++		if got := <-earlyA; got != http.StatusOK {
++			t.Fatalf("ga seq 1 after auth: %d, want 200", got)
++		}
+ 		if got := ts.status(t, http.MethodPost, "/xh/ga/0", make([]byte, 1000)); got != http.StatusOK {
+ 			t.Fatalf("authenticated ga seq 0 (drain unblock): %d, want 200", got)
+ 		}
+@@ -1741,16 +1838,19 @@
+ 		waitFor(t, "ga removed", func() bool { return ts.SessionCount() == 1 })
+ 
+ 		// Global space is now available for session gc.
++		connC, _ := ts.openDownload(t, "gc")
+ 		if got := ts.status(t, http.MethodPost, "/xh/gc/0", make([]byte, 500)); got != http.StatusOK {
+ 			t.Fatalf("gc seq 0 after drain: %d, want 200", got)
+ 		}
+ 		connB, _ := ts.openDownload(t, "gb")
++		if got := <-earlyB; got != http.StatusOK {
++			t.Fatalf("gb seq 1 after auth: %d, want 200", got)
++		}
+ 		if got := ts.status(t, http.MethodPost, "/xh/gb/0", make([]byte, 100)); got != http.StatusOK {
+ 			t.Fatalf("gb seq 0: %d", got)
+ 		}
+ 		readN(t, connB, 1100)
+ 		_ = connB.Close()
+-		connC, _ := ts.openDownload(t, "gc")
+ 		readN(t, connC, 500)
+ 		_ = connC.Close()
+ 		waitFor(t, "all sessions removed", func() bool { return ts.SessionCount() == 0 })
+@@ -1776,14 +1876,37 @@
+ 		hold := make(chan struct{})
+ 		t.Cleanup(func() { close(hold) })
+ 		ts.handler.hold = hold
+-		sendPre := func(remoteAddr, sid string, streamOne bool) int {
++		sendPre := func(remoteAddr, sid string, streamOne bool) bool {
++			before := ts.SessionCount()
+ 			if !streamOne {
+-				req := httptest.NewRequest(http.MethodPost, "https://example.com/xh/"+sid+"/0", bytes.NewReader([]byte("x")))
++				ctx, cancel := context.WithCancel(context.Background())
++				t.Cleanup(cancel)
++				req := httptest.NewRequest(http.MethodPost, "https://example.com/xh/"+sid+"/0", bytes.NewReader([]byte("x"))).WithContext(ctx)
+ 				req.RemoteAddr = remoteAddr
+ 				req.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
+ 				rec := httptest.NewRecorder()
+-				ts.ServeHTTP(rec, req)
+-				return rec.Code
++				done := make(chan int, 1)
++				go func() {
++					ts.ServeHTTP(rec, req)
++					done <- rec.Code
++				}()
++				deadline := time.Now().Add(500 * time.Millisecond)
++				for time.Now().Before(deadline) {
++					select {
++					case code := <-done:
++						if code != http.StatusNotFound {
++							t.Fatalf("rejected pre-handshake packet-up status = %d, want 404", code)
++						}
++						return false
++					default:
++					}
++					if ts.SessionCount() > before {
++						return true
++					}
++					time.Sleep(5 * time.Millisecond)
++				}
++				t.Fatalf("packet-up %s neither admitted nor rejected", sid)
++				return false
+ 			}
+ 			pr, pw := io.Pipe()
+ 			req := httptest.NewRequest(http.MethodPost, "https://example.com/xh/", pr)
+@@ -1802,27 +1925,30 @@
+ 					_ = pw.Close()
+ 					_ = c.Close()
+ 				})
+-				return http.StatusOK
++				return true
+ 			case code := <-done:
+ 				_ = pw.Close()
+-				return code
++				if code != http.StatusNotFound {
++					t.Fatalf("rejected pre-handshake stream-one status = %d, want 404", code)
++				}
++				return false
+ 			case <-time.After(2 * time.Second):
+ 				_ = pw.Close()
+ 				t.Fatal("stream-one pre-handshake request timed out")
+-				return 0
++				return false
+ 			}
+ 		}
+ 
+ 		// Attacker source fills its per-source quota (1 packet-up + 1 stream-one = 2).
+-		if got := sendPre("198.51.100.50:1001", "att-0", false); got != http.StatusOK {
+-			t.Fatalf("attacker 0: %d, want 200", got)
++		if !sendPre("198.51.100.50:1001", "att-0", false) {
++			t.Fatal("attacker 0 should be admitted")
+ 		}
+-		if got := sendPre("198.51.100.50:1002", "", true); got != http.StatusOK {
+-			t.Fatalf("attacker 1 (stream-one): %d, want 200", got)
++		if !sendPre("198.51.100.50:1002", "", true) {
++			t.Fatal("attacker 1 (stream-one) should be admitted")
+ 		}
+-		// Third from same source (including IPv4-mapped IPv6 and spoofed XFF) is blocked.
+-		if got := sendPre("[::ffff:198.51.100.50]:1003", "att-2", false); got != http.StatusServiceUnavailable {
+-			t.Fatalf("attacker 2 (mapped v6): %d, want 503", got)
++		// Third from same source (including IPv4-mapped IPv6 and spoofed XFF) is blocked as 404.
++		if sendPre("[::ffff:198.51.100.50]:1003", "att-2", false) {
++			t.Fatal("attacker 2 (mapped v6) should be rejected")
+ 		}
+ 		xffReq := httptest.NewRequest(http.MethodPost, "https://example.com/xh/att-3/0", bytes.NewReader([]byte("x")))
+ 		xffReq.RemoteAddr = "198.51.100.50:1004"
+@@ -1830,25 +1956,25 @@
+ 		xffReq.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
+ 		xffRec := httptest.NewRecorder()
+ 		ts.ServeHTTP(xffRec, xffReq)
+-		if xffRec.Code != http.StatusServiceUnavailable {
+-			t.Fatalf("attacker with spoofed XFF: %d, want 503", xffRec.Code)
++		if xffRec.Code != http.StatusNotFound {
++			t.Fatalf("attacker with spoofed XFF: %d, want 404", xffRec.Code)
+ 		}
+ 
+ 		// A distinct source is NOT locked out.
+-		if got := sendPre("203.0.113.10:2001", "good-0", false); got != http.StatusOK {
+-			t.Fatalf("legitimate source 0: %d, want 200", got)
++		if !sendPre("203.0.113.10:2001", "good-0", false) {
++			t.Fatal("legitimate source 0 should be admitted")
+ 		}
+-		if got := sendPre("203.0.113.10:2002", "good-1", false); got != http.StatusOK {
+-			t.Fatalf("legitimate source 1: %d, want 200", got)
++		if !sendPre("203.0.113.10:2002", "good-1", false) {
++			t.Fatal("legitimate source 1 should be admitted")
+ 		}
+ 
+ 		// Completing handshake for att-0 frees its pre-handshake source slot.
+ 		ts.access.Lock()
+ 		att0 := ts.sessions["att-0"]
+ 		ts.access.Unlock()
+-		att0.markHandshakeDone()
+-		if got := sendPre("198.51.100.50:1005", "att-4", false); got != http.StatusOK {
+-			t.Fatalf("attacker 4 after att-0 handshake done: %d, want 200", got)
++		att0.markAuthenticated()
++		if !sendPre("198.51.100.50:1005", "att-4", false) {
++			t.Fatal("attacker 4 after att-0 handshake done should be admitted")
+ 		}
+ 	})
+ 
+@@ -1858,6 +1984,7 @@
+ 			ServerMaxBufferedBytes: 1000,
+ 			ScMaxEachPostBytes:     "1000",
+ 		})
++		conn, _ := ts.openDownload(t, "pend")
+ 		// Fill buffer to maxBytes=1000.
+ 		if got := ts.status(t, http.MethodPost, "/xh/pend/1", make([]byte, 1000)); got != http.StatusOK {
+ 			t.Fatalf("seq 1: %d", got)
+@@ -1884,8 +2011,8 @@
+ 
+ 		// A second concurrent pending push must be rejected instead of piling up
+ 		// unboundedly in cond.Wait().
+-		if got := ts.status(t, http.MethodPost, "/xh/pend/3", make([]byte, 100)); got != http.StatusServiceUnavailable {
+-			t.Fatalf("second pending push status = %d, want 503", got)
++		if got := ts.status(t, http.MethodPost, "/xh/pend/3", make([]byte, 100)); got != http.StatusNotFound {
++			t.Fatalf("second pending push status = %d, want 404", got)
+ 		}
+ 		if got := ts.globalBufferedBytes.Load(); got != 2000 {
+ 			t.Fatalf("globalBufferedBytes = %d, want 2000", got)
+@@ -1895,7 +2022,6 @@
+ 		if got := ts.status(t, http.MethodPost, "/xh/pend/0", make([]byte, 1000)); got != http.StatusOK {
+ 			t.Fatalf("seq 0: %d", got)
+ 		}
+-		conn, _ := ts.openDownload(t, "pend")
+ 		readN(t, conn, 3000)
+ 		select {
+ 		case got := <-blocked:
+@@ -1913,6 +2039,7 @@
+ 
+ 		// Pending push bytes count toward maxBytes even when s.buffered alone
+ 		// would still have room (500 buffered + 600 pending + 400 new > 1000).
++		conn2, _ := ts.openDownload(t, "pend2")
+ 		if got := ts.status(t, http.MethodPost, "/xh/pend2/1", make([]byte, 500)); got != http.StatusOK {
+ 			t.Fatalf("pend2 seq 1: %d", got)
+ 		}
+@@ -1929,13 +2056,12 @@
+ 			defer s.access.Unlock()
+ 			return s.pendingCount == 1 && s.pendingBytes == 600
+ 		})
+-		if got := ts.status(t, http.MethodPost, "/xh/pend2/3", make([]byte, 400)); got != http.StatusServiceUnavailable {
+-			t.Fatalf("pend2 seq 3 (500+600+400 > 1000) status = %d, want 503", got)
++		if got := ts.status(t, http.MethodPost, "/xh/pend2/3", make([]byte, 400)); got != http.StatusNotFound {
++			t.Fatalf("pend2 seq 3 (500+600+400 > 1000) status = %d, want 404", got)
+ 		}
+ 		if got := ts.status(t, http.MethodPost, "/xh/pend2/0", make([]byte, 100)); got != http.StatusOK {
+ 			t.Fatalf("pend2 seq 0: %d", got)
+ 		}
+-		conn2, _ := ts.openDownload(t, "pend2")
+ 		readN(t, conn2, 1200)
+ 		if got := <-blocked2; got != http.StatusOK {
+ 			t.Fatalf("pend2 released status = %d, want 200", got)
+@@ -1946,6 +2072,41 @@
+ 			t.Fatalf("globalBufferedBytes = %d after pend2, want 0", got)
+ 		}
+ 	})
++
++	t.Run("pre-auth-waiters-bounded", func(t *testing.T) {
++		ts := newTestServer(t, option.V2RayXHTTPOptions{
++			Mode:                 modePacketUp,
++			ServerSessionTimeout: badoption.Duration(2 * time.Second),
++		})
++		ctx, cancel := context.WithCancel(context.Background())
++		t.Cleanup(cancel)
++		for i := 0; i < maxPreAuthWaiters; i++ {
++			go func(seq int) {
++				req := httptest.NewRequest(http.MethodPost, "https://example.com/xh/waitcap/"+strconv.Itoa(seq), bytes.NewReader([]byte("x"))).WithContext(ctx)
++				req.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
++				ts.ServeHTTP(httptest.NewRecorder(), req)
++			}(i)
++		}
++		waitFor(t, "pre-auth waiters at cap", func() bool {
++			ts.access.Lock()
++			s := ts.sessions["waitcap"]
++			ts.access.Unlock()
++			if s == nil {
++				return false
++			}
++			s.access.Lock()
++			defer s.access.Unlock()
++			return s.preAuthWaiters == maxPreAuthWaiters
++		})
++		// Next unauthenticated POST on the same session must be rejected immediately with 404.
++		req := httptest.NewRequest(http.MethodPost, "https://example.com/xh/waitcap/0", bytes.NewReader([]byte("x")))
++		req.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
++		rec := httptest.NewRecorder()
++		ts.ServeHTTP(rec, req)
++		if rec.Code != http.StatusNotFound {
++			t.Fatalf("over preAuthWaiters status = %d, want 404", rec.Code)
++		}
++	})
+ }
+ 
+ func TestServerPacketUpStallAndBypassDoS(t *testing.T) {
+@@ -1993,15 +2154,15 @@
+ 		if got := ts.globalBufferedBytes.Load(); got != 0 {
+ 			t.Fatalf("globalBufferedBytes while bodies stalled = %d, want 0", got)
+ 		}
+-		// A legitimate client upload must still succeed (not 503).
++		// A legitimate authenticated client upload must still succeed.
++		legitConn, _ := ts.openDownload(t, "legit")
+ 		if got := ts.status(t, http.MethodPost, "/xh/legit/0", make([]byte, 500)); got != http.StatusOK {
+ 			t.Fatalf("legit upload while attackers stalled: %d, want 200", got)
+ 		}
+-		legitConn, _ := ts.openDownload(t, "legit")
+ 		readN(t, legitConn, 500)
+ 		_ = legitConn.Close()
+ 
+-		// All stalled requests must time out (408) and free sessions.
++		// All stalled requests must time out with plain 404 and free sessions.
+ 		for i, c := range conns {
+ 			_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+ 			buf := make([]byte, 256)
+@@ -2009,8 +2170,8 @@
+ 			if err != nil && n == 0 {
+ 				t.Fatalf("read response %d: %v", i, err)
+ 			}
+-			if !strings.Contains(string(buf[:n]), "408") {
+-				t.Fatalf("stalled response %d = %q, want 408", i, string(buf[:n]))
++			if !strings.Contains(string(buf[:n]), "404") {
++				t.Fatalf("stalled response %d = %q, want 404", i, string(buf[:n]))
+ 			}
+ 		}
+ 		waitFor(t, "all sessions cleaned up", func() bool { return ts.SessionCount() == 0 })
+@@ -2034,11 +2195,11 @@
+ 		// Establish an authenticated session and fill globalBufferedBytes with seq 1.
+ 		connA, _ := ts.openDownload(t, "sf")
+ 		defer connA.Close()
+-		waitFor(t, "sf handshaken", func() bool {
++		waitFor(t, "sf authenticated", func() bool {
+ 			ts.access.Lock()
+ 			s := ts.sessions["sf"]
+ 			ts.access.Unlock()
+-			return s != nil && s.isHandshakeDone()
++			return s != nil && s.isAuthenticated()
+ 		})
+ 		if got := ts.status(t, http.MethodPost, "/xh/sf/1", make([]byte, 1000)); got != http.StatusOK {
+ 			t.Fatalf("sf seq 1: %d, want 200", got)
+@@ -2071,9 +2232,9 @@
+ 			return s.bypassInFlight
+ 		})
+ 
+-		// Second concurrent seq 0 request must NOT bypass and must get 503.
+-		if got := ts.status(t, http.MethodPost, "/xh/sf/0", make([]byte, 500)); got != http.StatusServiceUnavailable {
+-			t.Fatalf("second concurrent bypass status = %d, want 503", got)
++		// Second concurrent seq 0 request must NOT bypass and must get 404.
++		if got := ts.status(t, http.MethodPost, "/xh/sf/0", make([]byte, 500)); got != http.StatusNotFound {
++			t.Fatalf("second concurrent bypass status = %d, want 404", got)
+ 		}
+ 
+ 		// Finish c1 and verify session drains cleanly with globalBufferedBytes == 0.
+@@ -2111,8 +2272,8 @@
+ 		req.AddCookie(&http.Cookie{Name: "X-Data_0", Value: chunk})
+ 		rec := httptest.NewRecorder()
+ 		ts.ServeHTTP(rec, req)
+-		if rec.Code != http.StatusRequestEntityTooLarge {
+-			t.Fatalf("combined header+cookie over maxEachPost status = %d, want 413", rec.Code)
++		if rec.Code != http.StatusNotFound {
++			t.Fatalf("combined header+cookie over maxEachPost status = %d, want 404", rec.Code)
+ 		}
+ 		if got := ts.SessionCount(); got != 0 {
+ 			t.Fatalf("SessionCount = %d, want 0", got)
+--- a/transport/v2rayxhttp/server_handshake_test.go
++++ b/transport/v2rayxhttp/server_handshake_test.go
+@@ -151,13 +151,24 @@
+ 		server, ts := newHandshakeTestServer(t, muxEchoHandler(running), timeout)
+ 		ctx, cancel := context.WithCancel(context.Background())
+ 		defer cancel()
+-		response, err := ts.Client().Do(handshakeRequest(t, ctx, ts, http.MethodGet, "/xh/mux", nil))
+-		if err != nil {
+-			t.Fatal(err)
+-		}
+-		defer response.Body.Close()
++		dlCh := make(chan *http.Response, 1)
++		go func() {
++			if r, err := ts.Client().Do(handshakeRequest(t, ctx, ts, http.MethodGet, "/xh/mux", nil)); err == nil {
++				dlCh <- r
++			}
++		}()
+ 		<-running
+ 		postPacket(t, ts, "mux", 0, "ping0")
++		var response *http.Response
++		select {
++		case response = <-dlCh:
++		case <-time.After(5 * time.Second):
++			t.Fatal("download response did not arrive after auth")
++		}
++		defer response.Body.Close()
++		if response.StatusCode != http.StatusOK {
++			t.Fatalf("download status = %d, want 200", response.StatusCode)
++		}
+ 		readEcho(t, response.Body, "ping0")
+ 		time.Sleep(4 * timeout)
+ 		if n := server.SessionCount(); n != 1 {
+@@ -172,11 +183,12 @@
+ 		server, ts := newHandshakeTestServer(t, muxHandshakeOnlyHandler(running), timeout)
+ 		ctx, cancel := context.WithCancel(context.Background())
+ 		defer cancel()
+-		dlResp, err := ts.Client().Do(handshakeRequest(t, ctx, ts, http.MethodGet, "/xh/muxsu", nil))
+-		if err != nil {
+-			t.Fatal(err)
+-		}
+-		defer dlResp.Body.Close()
++		dlCh := make(chan *http.Response, 1)
++		go func() {
++			if r, err := ts.Client().Do(handshakeRequest(t, ctx, ts, http.MethodGet, "/xh/muxsu", nil)); err == nil {
++				dlCh <- r
++			}
++		}()
+ 		<-running
+ 
+ 		pr, pw := io.Pipe()
+@@ -195,6 +207,16 @@
+ 		if _, err := pw.Write([]byte("AUTH")); err != nil {
+ 			t.Fatal(err)
+ 		}
++		var dlResp *http.Response
++		select {
++		case dlResp = <-dlCh:
++		case <-time.After(5 * time.Second):
++			t.Fatal("download response did not arrive after ReportHandshakeSuccess")
++		}
++		defer dlResp.Body.Close()
++		if dlResp.StatusCode != http.StatusOK {
++			t.Fatalf("download status = %d, want 200", dlResp.StatusCode)
++		}
+ 		time.Sleep(4 * timeout)
+ 		if n := server.SessionCount(); n != 1 {
+ 			t.Fatalf("authenticated idle mux session dropped by the pre-handshake janitor (sessions=%d)", n)
+@@ -298,13 +320,34 @@
+ 		server, ts := newHandshakeTestServer(t, silentHandler(running), timeout)
+ 		ctx, cancel := context.WithCancel(context.Background())
+ 		defer cancel()
+-		response, err := ts.Client().Do(handshakeRequest(t, ctx, ts, http.MethodGet, "/xh/silent", nil))
++		dlCh := make(chan *http.Response, 1)
++		go func() {
++			if r, err := ts.Client().Do(handshakeRequest(t, ctx, ts, http.MethodGet, "/xh/silent", nil)); err == nil {
++				dlCh <- r
++			}
++		}()
++		<-running
++		postReq := handshakeRequest(t, context.Background(), ts, http.MethodPost, "/xh/silent/0", strings.NewReader("hello"))
++		postResp, err := ts.Client().Do(postReq)
+ 		if err != nil {
+ 			t.Fatal(err)
+ 		}
+-		defer response.Body.Close()
+-		<-running
+-		postPacket(t, ts, "silent", 0, "hello")
++		_, _ = io.Copy(io.Discard, postResp.Body)
++		_ = postResp.Body.Close()
++		if postResp.StatusCode != http.StatusNotFound {
++			t.Fatalf("unauthenticated packet-up status = %d, want 404", postResp.StatusCode)
++		}
++		var dlResp *http.Response
++		select {
++		case dlResp = <-dlCh:
++		case <-time.After(5 * time.Second):
++			t.Fatal("silent download response did not finish")
++		}
++		_, _ = io.Copy(io.Discard, dlResp.Body)
++		_ = dlResp.Body.Close()
++		if dlResp.StatusCode != http.StatusNotFound {
++			t.Fatalf("unauthenticated download status = %d, want 404", dlResp.StatusCode)
++		}
+ 		waitFor(t, "unanswered pre-handshake session dropped", func() bool { return server.SessionCount() == 0 })
+ 	})
+ }

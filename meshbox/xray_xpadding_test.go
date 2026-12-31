@@ -5,6 +5,7 @@ package meshbox_test
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -254,6 +255,95 @@ func (c xpaddingCase) checkServerLengths(t *testing.T, upstream *url.URL) {
 	}
 }
 
+// checkMeshboxServerLengths verifies that the hardened meshbox server rejects
+// both out-of-range padding and unauthenticated in-range padding with plain
+// 404 Not Found and zero transport headers (never answering 200 before VLESS
+// authentication).
+func (c xpaddingCase) checkMeshboxServerLengths(t *testing.T, upstream *url.URL) {
+	t.Helper()
+	transport := &http.Transport{}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	tolerance := 0
+	if c.method == "tokenish" {
+		tolerance = 2
+	}
+	checkNoLeak := func(t *testing.T, resp *http.Response) {
+		t.Helper()
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		assertPlainXHTTPNotFound(t, resp, body, nil)
+		if got := resp.Header.Get(xpaddingHeader); got != "" {
+			t.Fatalf("404 leaked configured padding header %s: %q", xpaddingHeader, got)
+		}
+		if got := resp.Header.Get("Set-Cookie"); got != "" {
+			t.Fatalf("404 leaked Set-Cookie: %q", got)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		length int
+		valid  bool
+	}{
+		{"too-short", xpaddingMin - tolerance - 1, false},
+		{"too-long", xpaddingMax + tolerance + 1, false},
+		{"lower-bound-unauth", xpaddingMin - tolerance, true},
+		{"upper-bound-unauth", xpaddingMax + tolerance, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pad := strings.Repeat("X", tc.length)
+			if !tc.valid {
+				req, err := http.NewRequest(http.MethodPost, upstream.String()+xpaddingPath+tc.name+"/0", strings.NewReader("test packet"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.setRequestPadding(req, pad)
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkNoLeak(t, resp)
+				return
+			}
+			// Pair an unauthenticated GET + POST with bogus VLESS bytes so VLESS
+			// auth runs and fails immediately; neither request may return 200.
+			dlReq, err := http.NewRequest(http.MethodGet, upstream.String()+xpaddingPath+tc.name, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.setRequestPadding(dlReq, pad)
+			dlCh := make(chan *http.Response, 1)
+			dlErr := make(chan error, 1)
+			go func() {
+				r, err := client.Do(dlReq)
+				if err != nil {
+					dlErr <- err
+					return
+				}
+				dlCh <- r
+			}()
+			postReq, err := http.NewRequest(http.MethodPost, upstream.String()+xpaddingPath+tc.name+"/0", strings.NewReader("not-valid-vless-header-0123456789"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.setRequestPadding(postReq, pad)
+			postResp, err := client.Do(postReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkNoLeak(t, postResp)
+			select {
+			case dlResp := <-dlCh:
+				checkNoLeak(t, dlResp)
+			case err := <-dlErr:
+				t.Fatal(err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("unauthenticated download did not return 404")
+			}
+		})
+	}
+}
+
 func TestXrayXPadding(t *testing.T) {
 	bin := xrayBinary(t)
 	for _, method := range []string{"repeat-x", "tokenish"} {
@@ -268,7 +358,11 @@ func TestXrayXPadding(t *testing.T) {
 						port := startXPaddingServer(t, bin, c, server.xray)
 						upstream := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)}
 						t.Run("length-validation", func(t *testing.T) {
-							c.checkServerLengths(t, upstream)
+							if server.xray {
+								c.checkServerLengths(t, upstream)
+							} else {
+								c.checkMeshboxServerLengths(t, upstream)
+							}
 						})
 						for _, client := range []struct {
 							name string

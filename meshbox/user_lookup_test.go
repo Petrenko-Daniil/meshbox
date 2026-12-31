@@ -187,9 +187,9 @@ func TestUserLookupAfterAddReplaceRemove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	busySpec := makeSpec([]User{{Key: "u-busy", UUID: uuid3}})
-	busySpec.ListenPort = uint16(ln.Addr().(*net.TCPAddr).Port)
+	busySpec.ListenPort = uint16(ln.Addr().(*net.TCPAddr).Port) //nolint:gosec // G115: a TCP port fits
 	if err := srv.UpsertInbound(busySpec); err == nil {
 		t.Fatal("expected error starting inbound on busy port")
 	}

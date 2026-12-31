@@ -194,8 +194,9 @@ func TestVLESSRotationIsScopedToInbound(t *testing.T) {
 	s := &Server{tracker: newSessionTracker(nil)}
 	for _, tag := range []string{"a", "b"} {
 		c, peer := net.Pipe()
-		defer peer.Close()
-		defer s.tracker.RoutedConnection(t.Context(), c, adapter.InboundContext{Inbound: tag, User: "alice"}, nil, nil).Close()
+		defer func() { _ = peer.Close() }()
+		tracked := s.tracker.RoutedConnection(t.Context(), c, adapter.InboundContext{Inbound: tag, User: "alice"}, nil, nil)
+		defer func() { _ = tracked.Close() }()
 	}
 	old := []User{{Key: "alice", UUID: "first"}}
 	s.closeRemovedCredentialsLocked("a", "vless", old, old)

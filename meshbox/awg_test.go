@@ -151,7 +151,7 @@ func TestAWGPeerAddRemoveIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer again.Close()
+	defer func() { _ = again.Close() }()
 	if err := echoRoundTrip(again); err != nil {
 		t.Fatal(err)
 	}

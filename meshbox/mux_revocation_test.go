@@ -31,7 +31,7 @@ func TestRevokeBeforeOutboundSelection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer srv.Close()
+			defer func() { _ = srv.Close() }()
 			if err = srv.Start(); err != nil {
 				t.Fatal(err)
 			}
@@ -44,7 +44,7 @@ func TestRevokeBeforeOutboundSelection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			// No child stream or DNS query is necessary to own a live connection.
 			if err = vless.WriteRequest(conn, vless.Request{UUID: [16]byte{1}, Command: tc.command, Destination: tc.dest}, nil); err != nil {
 				t.Fatal(err)

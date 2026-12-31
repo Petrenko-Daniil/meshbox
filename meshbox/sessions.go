@@ -367,6 +367,7 @@ func (t *sessionTracker) RoutedConnection(_ context.Context, conn net.Conn, meta
 		},
 	}
 	if !t.addIfAllowed(id, userKey, metadata, N.NetworkTCP, outTag, func() { _ = tc.Close() }) {
+		tc.denied = true
 		_ = tc.Close()
 		return tc
 	}
@@ -387,6 +388,7 @@ func (t *sessionTracker) RoutedPacketConnection(_ context.Context, conn N.Packet
 		},
 	}
 	if !t.addIfAllowed(id, userKey, metadata, N.NetworkUDP, outTag, func() { _ = tc.Close() }) {
+		tc.denied = true
 		_ = tc.Close()
 		return tc
 	}
@@ -404,7 +406,10 @@ func (t *sessionTracker) RoutedFlow(_ context.Context, metadata adapter.InboundC
 
 var _ adapter.ConnectionTracker = (*sessionTracker)(nil)
 
+func (c *trackedServerConn) AdmissionDenied() bool { return c.denied }
+
 type trackedServerConn struct {
+	denied bool
 	net.Conn
 	closeOnce sync.Once
 	onClose   func()
@@ -461,7 +466,10 @@ func (c *trackedServerConn) ReaderReplaceable() bool { return true }
 func (c *trackedServerConn) WriterReplaceable() bool { return true }
 func (c *trackedServerConn) Upstream() any           { return c.Conn }
 
+func (c *trackedServerPacketConn) AdmissionDenied() bool { return c.denied }
+
 type trackedServerPacketConn struct {
+	denied bool
 	N.PacketConn
 	closeOnce sync.Once
 	onClose   func()

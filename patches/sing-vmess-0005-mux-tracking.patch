@@ -1,0 +1,28 @@
+--- a/mux.go
++++ b/mux.go
+@@ -17,7 +17,25 @@
+ 	N "github.com/sagernet/sing/common/network"
+ )
+ 
++type muxTrackerKey struct{}
++
++type MuxTracker func(context.Context, net.Conn) net.Conn
++
++func WithMuxTracker(ctx context.Context, track MuxTracker) context.Context {
++	return context.WithValue(ctx, muxTrackerKey{}, track)
++}
++
++// TrackMux registers the parent even when no child stream has opened.
++func TrackMux(ctx context.Context, conn net.Conn) net.Conn {
++	if track, ok := ctx.Value(muxTrackerKey{}).(MuxTracker); ok {
++		return track(ctx, conn)
++	}
++	return conn
++}
++
+ func HandleMuxConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, handler Handler) error {
++	conn = TrackMux(ctx, conn)
++	defer conn.Close()
+ 	ctx, cancel := context.WithCancelCause(ctx)
+ 	session := &serverSession{
+ 		ctx:           ctx,

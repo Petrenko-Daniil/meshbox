@@ -1,0 +1,1 @@
+Track native and sing-mux parents independently of their children and register DNS flows before dispatch. Reject denied sessions even with buffered DNS packets. Tested by TestRevokeBeforeOutboundSelection.

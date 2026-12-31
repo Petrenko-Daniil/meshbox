@@ -1,0 +1,46 @@
+--- a/transport/v2rayxhttp/server_test.go
++++ b/transport/v2rayxhttp/server_test.go
+@@ -32,11 +32,19 @@
+ 	"golang.org/x/net/http2"
+ )
+ 
+-// captureHandler hands every accepted conn to the test.
+-type captureHandler struct{ conns chan net.Conn }
++// captureHandler hands every accepted conn to the test. A non-nil hold keeps
++// NewConnectionEx running until it is closed, as an inbound that is still
++// authenticating would: returning ends the pre-handshake state.
++type captureHandler struct {
++	conns chan net.Conn
++	hold  chan struct{}
++}
+ 
+ func (h *captureHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+ 	h.conns <- conn
++	if h.hold != nil {
++		<-h.hold
++	}
+ }
+ 
+ type testServer struct {
+@@ -1629,8 +1637,9 @@
+ 			}
+ 		}
+ 
+-		// Rejected by session limit: must not read the 1 MiB body.
+-		body := &countingBody{data: make([]byte, 1<<20)}
++		// Rejected by session limit: must not read the body. It stays below
++		// sc_max_each_post_bytes, which is checked first and answers 413.
++		body := &countingBody{data: make([]byte, 512<<10)}
+ 		req := httptest.NewRequest(http.MethodPost, "https://example.com/xh/s99/0", body)
+ 		req.ContentLength = int64(len(body.data))
+ 		req.RemoteAddr = "198.51.100.10:12345"
+@@ -1764,6 +1773,9 @@
+ 			Mode:              modeAuto,
+ 			ServerMaxSessions: 32, // maxPreHandshake = 8, perSource = 2
+ 		})
++		hold := make(chan struct{})
++		t.Cleanup(func() { close(hold) })
++		ts.handler.hold = hold
+ 		sendPre := func(remoteAddr, sid string, streamOne bool) int {
+ 			if !streamOne {
+ 				req := httptest.NewRequest(http.MethodPost, "https://example.com/xh/"+sid+"/0", bytes.NewReader([]byte("x")))

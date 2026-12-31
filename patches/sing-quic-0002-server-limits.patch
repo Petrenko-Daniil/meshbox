@@ -1,0 +1,252 @@
+--- /dev/null
++++ b/hysteria2/server_limits_test.go
+@@ -0,0 +1,48 @@
++package hysteria2
++
++import (
++	"github.com/sagernet/sing/common/buf"
++	aTLS "github.com/sagernet/sing/common/tls"
++	"net/http/httptest"
++	"testing"
++)
++
++type testTLS struct{ aTLS.ServerConfig }
++
++func (testTLS) NextProtos() []string { return []string{"h3"} }
++
++func TestServerResourceLimits(t *testing.T) {
++	svc, err := NewService[string](ServiceOptions{TLSConfig: testTLS{}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg := svc.quicConfig
++	if cfg.MaxIncomingStreams != 256 || cfg.InitialConnectionReceiveWindow > 1<<20 || cfg.InitialStreamReceiveWindow > 256<<10 {
++		t.Fatal("unbounded server defaults")
++	}
++	s := &serverSession[string]{Service: svc, connDone: make(chan struct{}), udpConnMap: make(map[uint32]*udpPacketConn)}
++	for i := range maxUDPSessions {
++		s.udpConnMap[uint32(i)] = &udpPacketConn{}
++	}
++	// Rejection must occur before allocating a handler or touching QUIC.
++	drop := func() {
++		m := allocMessage()
++		m.data = buf.New()
++		m.sessionID = maxUDPSessions
++		s.handleUDPMessage(m)
++		if _, ok := s.udpConnMap[maxUDPSessions]; ok {
++			t.Fatal("unexpected session")
++		}
++	}
++	drop()
++	clear(s.udpConnMap)
++	close(s.connDone)
++	drop()
++	s.preAuth.Store(16)
++	rec := httptest.NewRecorder()
++	s.masqueradeHandler = nil
++	s.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
++	if rec.Code != 404 || s.preAuth.Load() != 16 {
++		t.Fatal("pre-auth request limit")
++	}
++}
+--- a/hysteria2/service.go
++++ b/hysteria2/service.go
+@@ -86,10 +86,10 @@
+ 	quicConfig := &quic.Config{
+ 		DisablePathMTUDiscovery:        !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin"),
+ 		EnableDatagrams:                !options.UDPDisabled,
+-		MaxIncomingStreams:             1 << 60,
+-		InitialStreamReceiveWindow:     hysteria.DefaultStreamReceiveWindow,
++		MaxIncomingStreams:             256,
++		InitialStreamReceiveWindow:     256 << 10,
+ 		MaxStreamReceiveWindow:         hysteria.DefaultStreamReceiveWindow,
+-		InitialConnectionReceiveWindow: hysteria.DefaultConnReceiveWindow,
++		InitialConnectionReceiveWindow: 1 << 20,
+ 		MaxConnectionReceiveWindow:     hysteria.DefaultConnReceiveWindow,
+ 		MaxIdleTimeout:                 hysteria.DefaultMaxIdleTimeout,
+ 		KeepAlivePeriod:                hysteria.DefaultKeepAlivePeriod,
+@@ -303,6 +303,7 @@
+ 	}
+ 	httpServer := http3.Server{
+ 		Handler:          session,
++		MaxHeaderBytes:   32 << 10,
+ 		StreamDispatcher: session.dispatchStream,
+ 	}
+ 	_ = httpServer.ServeQUICConn(connection)
+@@ -319,6 +320,7 @@
+ 	connAccess    sync.Mutex
+ 	connDone      chan struct{}
+ 	connErr       error
++	preAuth       atomic.Int32
+ 	authAccess    sync.Mutex
+ 	authenticated atomic.Bool
+ 	authUser      U
+@@ -327,6 +329,13 @@
+ }
+ 
+ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	if !s.authenticated.Load() {
++		defer s.preAuth.Add(-1)
++		if s.preAuth.Add(1) > 16 {
++			http.NotFound(w, r)
++			return
++		}
++	}
+ 	if r.Method == http.MethodPost && r.Host == protocol.URLHost && r.URL.Path == protocol.URLPath {
+ 		s.authAccess.Lock()
+ 		if s.authenticated.Load() {
+--- a/hysteria2/service_packet.go
++++ b/hysteria2/service_packet.go
+@@ -34,23 +34,39 @@
+ 	return nil
+ }
+ 
++const maxUDPSessions = 256
++
+ func (s *serverSession[U]) handleUDPMessage(message *udpMessage) {
+ 	sessionID := message.sessionID
+-	s.udpAccess.RLock()
++	s.udpAccess.Lock()
+ 	udpConn, loaded := s.udpConnMap[sessionID]
+-	s.udpAccess.RUnlock()
++	select {
++	case <-s.connDone:
++		s.udpAccess.Unlock()
++		message.releaseMessage()
++		return
++	default:
++	}
++	if !loaded && len(s.udpConnMap) >= maxUDPSessions {
++		s.udpAccess.Unlock()
++		message.releaseMessage()
++		return
++	}
+ 	if !loaded || common.Done(udpConn.ctx) {
+ 		udpConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, s.authUser), s.quicConn, func() {
+ 			s.udpAccess.Lock()
+-			delete(s.udpConnMap, sessionID)
++			if s.udpConnMap[sessionID] == udpConn {
++				delete(s.udpConnMap, sessionID)
++			}
+ 			s.udpAccess.Unlock()
+ 		})
+ 		udpConn.sessionID = sessionID
+-		s.udpAccess.Lock()
+ 		s.udpConnMap[sessionID] = udpConn
+ 		s.udpAccess.Unlock()
+ 		newCtx, newConn := canceler.NewPacketConn(udpConn.ctx, udpConn, s.udpTimeout)
+ 		go s.handler.NewPacketConnectionEx(newCtx, newConn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), M.ParseSocksaddr(message.destination).Unwrap(), nil)
++	} else {
++		s.udpAccess.Unlock()
+ 	}
+ 	udpConn.inputPacket(message)
+ }
+--- /dev/null
++++ b/tuic/server_limits_test.go
+@@ -0,0 +1,36 @@
++package tuic
++
++import (
++	"github.com/sagernet/sing/common/buf"
++	"testing"
++)
++
++func TestServerResourceLimits(t *testing.T) {
++	svc, err := NewService[string](ServiceOptions{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg := svc.quicConfig
++	if cfg.MaxIncomingStreams != 256 || cfg.MaxIncomingUniStreams != 256 {
++		t.Fatal("unbounded server defaults")
++	}
++	s := &serverSession[string]{Service: svc, connDone: make(chan struct{}), udpConnMap: make(map[uint16]*udpPacketConn)}
++	for i := range maxUDPSessions {
++		s.udpConnMap[uint16(i)] = &udpPacketConn{}
++	}
++	// Rejection must occur before allocating a handler or touching QUIC.
++	drop := func() {
++		m := allocMessage()
++		m.data = buf.New()
++		m.sessionID = maxUDPSessions
++		s.handleUDPMessage(m, false)
++		if _, ok := s.udpConnMap[maxUDPSessions]; ok {
++			t.Fatal("unexpected session")
++		}
++	}
++	drop()
++	clear(s.udpConnMap)
++	close(s.connDone)
++	drop()
++
++}
+--- a/tuic/service.go
++++ b/tuic/service.go
+@@ -71,8 +71,8 @@
+ 		DisablePathMTUDiscovery: !(runtime.GOOS == "windows" || runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin"),
+ 		EnableDatagrams:         true,
+ 		Allow0RTT:               options.ZeroRTTHandshake,
+-		MaxIncomingStreams:      1 << 60,
+-		MaxIncomingUniStreams:   1 << 60,
++		MaxIncomingStreams:      256,
++		MaxIncomingUniStreams:   256,
+ 		DisablePathManager:      true,
+ 	}
+ 	qtls.ApplyQUICOptions(quicConfig, options.QUICOptions)
+@@ -297,7 +297,9 @@
+ 		if loaded {
+ 			udpConn.closeWithError(E.New("remote closed"))
+ 			s.udpAccess.Lock()
+-			delete(s.udpConnMap, sessionID)
++			if s.udpConnMap[sessionID] == udpConn {
++				delete(s.udpConnMap, sessionID)
++			}
+ 			s.udpAccess.Unlock()
+ 		}
+ 		return nil
+--- a/tuic/service_packet.go
++++ b/tuic/service_packet.go
+@@ -52,23 +52,39 @@
+ 	}
+ }
+ 
++const maxUDPSessions = 256
++
+ func (s *serverSession[U]) handleUDPMessage(message *udpMessage, udpStream bool) {
+ 	sessionID := message.sessionID
+-	s.udpAccess.RLock()
++	s.udpAccess.Lock()
+ 	udpConn, loaded := s.udpConnMap[sessionID]
+-	s.udpAccess.RUnlock()
++	select {
++	case <-s.connDone:
++		s.udpAccess.Unlock()
++		message.releaseMessage()
++		return
++	default:
++	}
++	if !loaded && len(s.udpConnMap) >= maxUDPSessions {
++		s.udpAccess.Unlock()
++		message.releaseMessage()
++		return
++	}
+ 	if !loaded || common.Done(udpConn.ctx) {
+ 		udpConn = newUDPPacketConn(auth.ContextWithUser(s.ctx, s.authUser), s.quicConn, udpStream, true, func() {
+ 			s.udpAccess.Lock()
+-			delete(s.udpConnMap, sessionID)
++			if s.udpConnMap[sessionID] == udpConn {
++				delete(s.udpConnMap, sessionID)
++			}
+ 			s.udpAccess.Unlock()
+ 		})
+ 		udpConn.sessionID = sessionID
+-		s.udpAccess.Lock()
+ 		s.udpConnMap[sessionID] = udpConn
+ 		s.udpAccess.Unlock()
+ 		newCtx, newConn := canceler.NewPacketConn(udpConn.ctx, udpConn, s.udpTimeout)
+ 		go s.handler.NewPacketConnectionEx(newCtx, newConn, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), message.destination, nil)
++	} else {
++		s.udpAccess.Unlock()
+ 	}
+ 	udpConn.inputPacket(message)
+ }

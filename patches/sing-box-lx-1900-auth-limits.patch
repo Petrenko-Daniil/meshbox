@@ -1,0 +1,377 @@
+--- /dev/null
++++ b/common/preauth/limit.go
+@@ -0,0 +1,40 @@
++// Package preauth bounds pending protocol headers after transport setup.
++package preauth
++
++import (
++	"context"
++	"net"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	C "github.com/sagernet/sing-box/constant"
++)
++
++const maxPending = 256
++
++type Limiter struct{ pending atomic.Int32 }
++type finishKey struct{}
++
++func (l *Limiter) Begin(ctx context.Context, conn net.Conn) (context.Context, bool) {
++	return l.begin(ctx, conn, C.TCPTimeout)
++}
++
++func (l *Limiter) begin(ctx context.Context, conn net.Conn, d time.Duration) (context.Context, bool) {
++	if l.pending.Add(1) > maxPending {
++		l.pending.Add(-1)
++		return ctx, false
++	}
++	// HTTP/2 wrappers may not support deadlines. Closing also interrupts
++	// their request body reader without closing the multiplexed socket.
++	timer := time.AfterFunc(d, func() { _ = conn.Close() })
++	finish := sync.OnceFunc(func() { timer.Stop(); l.pending.Add(-1) })
++	return context.WithValue(ctx, finishKey{}, finish), true
++}
++
++// Finish releases the slot before dispatch, including synchronous mux loops.
++func Finish(ctx context.Context) {
++	if finish, ok := ctx.Value(finishKey{}).(func()); ok {
++		finish()
++	}
++}
+--- /dev/null
++++ b/common/preauth/limit_test.go
+@@ -0,0 +1,43 @@
++package preauth
++
++import (
++	"context"
++	"net"
++	"testing"
++	"time"
++)
++
++func TestPendingAuthentication(t *testing.T) {
++	var l Limiter
++	a, b := net.Pipe()
++	defer b.Close()
++	ctx, ok := l.begin(context.Background(), a, 20*time.Millisecond)
++	if !ok {
++		t.Fatal("first connection refused")
++	}
++	b.SetReadDeadline(time.Now().Add(time.Second))
++	if _, err := b.Read(make([]byte, 1)); err == nil {
++		t.Fatal("still open")
++	} else if e, ok := err.(net.Error); ok && e.Timeout() {
++		t.Fatal("no authentication timeout")
++	}
++	Finish(ctx)
++	if l.pending.Load() != 0 {
++		t.Fatal("slot leak")
++	}
++	a, b = net.Pipe()
++	defer a.Close()
++	defer b.Close()
++	ctx, _ = l.begin(context.Background(), a, 10*time.Millisecond)
++	Finish(ctx)
++	Finish(ctx)
++	time.Sleep(25 * time.Millisecond)
++	go b.Write([]byte{1})
++	if _, err := a.Read(make([]byte, 1)); err != nil || l.pending.Load() != 0 {
++		t.Fatal("authenticated connection expired", err)
++	}
++	l.pending.Store(maxPending)
++	if _, ok := l.Begin(ctx, a); ok || l.pending.Load() != maxPending {
++		t.Fatal("capacity")
++	}
++}
+--- a/protocol/trojan/inbound.go
++++ b/protocol/trojan/inbound.go
+@@ -9,6 +9,7 @@
+ 	"github.com/sagernet/sing-box/adapter/inbound"
+ 	"github.com/sagernet/sing-box/common/listener"
+ 	"github.com/sagernet/sing-box/common/mux"
++	"github.com/sagernet/sing-box/common/preauth"
+ 	"github.com/sagernet/sing-box/common/tls"
+ 	C "github.com/sagernet/sing-box/constant"
+ 	"github.com/sagernet/sing-box/log"
+@@ -32,6 +33,7 @@
+ 
+ type Inbound struct {
+ 	inbound.Adapter
++	pending                  preauth.Limiter
+ 	muxRouter                adapter.Router
+ 	router                   adapter.ConnectionRouterEx
+ 	logger                   log.ContextLogger
+@@ -181,7 +183,14 @@
+ 		}
+ 		conn = tlsConn
+ 	}
++	ctx, ok := h.pending.Begin(ctx, conn)
++	if !ok {
++		N.CloseOnHandshakeFailure(conn, onClose, E.New("too many pending handshakes"))
++		return
++	}
++	defer preauth.Finish(ctx)
+ 	ctx = vmess.WithMuxTracker(ctx, func(ctx context.Context, parent net.Conn) net.Conn {
++		preauth.Finish(ctx)
+ 		meta := metadata
+ 		meta.Inbound, meta.InboundType = h.Tag(), h.Type()
+ 		index, _ := auth.UserFromContext[int](ctx)
+@@ -201,6 +210,7 @@
+ }
+ 
+ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	preauth.Finish(ctx)
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+ 	userIndex, loaded := auth.UserFromContext[int](ctx)
+@@ -219,6 +229,7 @@
+ }
+ 
+ func (h *Inbound) newPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	preauth.Finish(ctx)
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+ 	userIndex, loaded := auth.UserFromContext[int](ctx)
+@@ -237,6 +248,7 @@
+ }
+ 
+ func (h *Inbound) fallbackConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	preauth.Finish(ctx)
+ 	var fallbackAddr M.Socksaddr
+ 	if len(h.fallbackAddrTLSNextProto) > 0 {
+ 		if tlsConn, loaded := common.Cast[tls.Conn](conn); loaded {
+--- a/protocol/vless/inbound.go
++++ b/protocol/vless/inbound.go
+@@ -13,6 +13,7 @@
+ 	"github.com/sagernet/sing-box/adapter/inbound"
+ 	"github.com/sagernet/sing-box/common/listener"
+ 	"github.com/sagernet/sing-box/common/mux"
++	"github.com/sagernet/sing-box/common/preauth"
+ 	"github.com/sagernet/sing-box/common/tls"
+ 	"github.com/sagernet/sing-box/common/uot"
+ 	C "github.com/sagernet/sing-box/constant"
+@@ -40,6 +41,7 @@
+ 
+ type Inbound struct {
+ 	inbound.Adapter
++	pending    preauth.Limiter
+ 	muxRouter  adapter.Router
+ 	ctx        context.Context
+ 	router     adapter.ConnectionRouterEx
+@@ -203,7 +205,14 @@
+ 		}
+ 		conn = tlsConn
+ 	}
++	ctx, ok := h.pending.Begin(ctx, conn)
++	if !ok {
++		N.CloseOnHandshakeFailure(conn, onClose, E.New("too many pending handshakes"))
++		return
++	}
++	defer preauth.Finish(ctx)
+ 	ctx = vmess.WithMuxTracker(ctx, func(ctx context.Context, parent net.Conn) net.Conn {
++		preauth.Finish(ctx)
+ 		meta := metadata
+ 		meta.Inbound, meta.InboundType = h.Tag(), h.Type()
+ 		key, _ := auth.UserFromContext[string](ctx)
+@@ -223,6 +232,7 @@
+ }
+ 
+ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	preauth.Finish(ctx)
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+ 	userKey, loaded := auth.UserFromContext[string](ctx)
+@@ -239,6 +249,7 @@
+ }
+ 
+ func (h *Inbound) newPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	preauth.Finish(ctx)
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+ 	userKey, loaded := auth.UserFromContext[string](ctx)
+--- a/protocol/vmess/inbound.go
++++ b/protocol/vmess/inbound.go
+@@ -9,6 +9,7 @@
+ 	"github.com/sagernet/sing-box/adapter/inbound"
+ 	"github.com/sagernet/sing-box/common/listener"
+ 	"github.com/sagernet/sing-box/common/mux"
++	"github.com/sagernet/sing-box/common/preauth"
+ 	"github.com/sagernet/sing-box/common/tls"
+ 	"github.com/sagernet/sing-box/common/uot"
+ 	C "github.com/sagernet/sing-box/constant"
+@@ -36,6 +37,7 @@
+ 
+ type Inbound struct {
+ 	inbound.Adapter
++	pending   preauth.Limiter
+ 	muxRouter adapter.Router
+ 	ctx       context.Context
+ 	router    adapter.ConnectionRouterEx
+@@ -165,7 +167,14 @@
+ 		}
+ 		conn = tlsConn
+ 	}
++	ctx, ok := h.pending.Begin(ctx, conn)
++	if !ok {
++		N.CloseOnHandshakeFailure(conn, onClose, E.New("too many pending handshakes"))
++		return
++	}
++	defer preauth.Finish(ctx)
+ 	ctx = vmess.WithMuxTracker(ctx, func(ctx context.Context, parent net.Conn) net.Conn {
++		preauth.Finish(ctx)
+ 		meta := metadata
+ 		meta.Inbound, meta.InboundType = h.Tag(), h.Type()
+ 		index, _ := auth.UserFromContext[int](ctx)
+@@ -185,6 +194,7 @@
+ }
+ 
+ func (h *Inbound) newConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	preauth.Finish(ctx)
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+ 	userIndex, loaded := auth.UserFromContext[int](ctx)
+@@ -203,6 +213,7 @@
+ }
+ 
+ func (h *Inbound) newPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	preauth.Finish(ctx)
+ 	metadata.Inbound = h.Tag()
+ 	metadata.InboundType = h.Type()
+ 	userIndex, loaded := auth.UserFromContext[int](ctx)
+--- a/transport/v2raygrpclite/server.go
++++ b/transport/v2raygrpclite/server.go
+@@ -11,6 +11,7 @@
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/common/grpcname"
+ 	"github.com/sagernet/sing-box/common/tls"
++	C "github.com/sagernet/sing-box/constant"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing-box/transport/v2rayhttp"
+@@ -52,8 +53,13 @@
+ 			IdleTimeout: time.Duration(options.IdleTimeout),
+ 		},
+ 	}
++	if server.h2Server.IdleTimeout == 0 {
++		server.h2Server.IdleTimeout = 4 * C.TCPTimeout
++	}
+ 	server.httpServer = &http.Server{
+-		Handler: server,
++		IdleTimeout:       4 * C.TCPTimeout,
++		Handler:           server,
++		ReadHeaderTimeout: C.TCPTimeout, MaxHeaderBytes: 64 << 10,
+ 		BaseContext: func(net.Listener) context.Context {
+ 			return ctx
+ 		},
+--- a/transport/v2rayhttp/server.go
++++ b/transport/v2rayhttp/server.go
+@@ -60,10 +60,14 @@
+ 	if !strings.HasPrefix(server.path, "/") {
+ 		server.path = "/" + server.path
+ 	}
++	if server.h2Server.IdleTimeout == 0 {
++		server.h2Server.IdleTimeout = 4 * C.TCPTimeout
++	}
+ 	server.httpServer = &http.Server{
++		IdleTimeout:       4 * C.TCPTimeout,
+ 		Handler:           server,
+ 		ReadHeaderTimeout: C.TCPTimeout,
+-		MaxHeaderBytes:    http.DefaultMaxHeaderBytes,
++		MaxHeaderBytes:    64 << 10,
+ 		BaseContext: func(net.Listener) context.Context {
+ 			return ctx
+ 		},
+@@ -111,8 +115,13 @@
+ 		}
+ 		var requestBody *buf.Buffer
+ 		if contentLength := int(request.ContentLength); contentLength > 0 {
++			controller := http.NewResponseController(writer)
++			_ = controller.SetReadDeadline(time.Now().Add(C.TCPTimeout))
+ 			requestBody = buf.NewSize(contentLength)
+ 			_, err := requestBody.ReadFullFrom(request.Body, contentLength)
++			if err == nil {
++				_ = controller.SetReadDeadline(time.Time{})
++			}
+ 			if err != nil {
+ 				requestBody.Release()
+ 				s.invalidRequest(writer, request, 0, E.Cause(err, "read request"))
+--- a/transport/v2rayhttpupgrade/server.go
++++ b/transport/v2rayhttpupgrade/server.go
+@@ -51,9 +51,10 @@
+ 		server.path = "/" + server.path
+ 	}
+ 	server.httpServer = &http.Server{
++		IdleTimeout:       4 * C.TCPTimeout,
+ 		Handler:           server,
+ 		ReadHeaderTimeout: C.TCPTimeout,
+-		MaxHeaderBytes:    http.DefaultMaxHeaderBytes,
++		MaxHeaderBytes:    64 << 10,
+ 		BaseContext: func(net.Listener) context.Context {
+ 			return ctx
+ 		},
+--- /dev/null
++++ b/transport/v2raywebsocket/limit_test.go
+@@ -0,0 +1,13 @@
++package v2raywebsocket
++
++import "testing"
++
++func TestEarlyDataBound(t *testing.T) {
++	s := Server{maxEarlyData: 2}
++	if _, err := s.decodeEarlyData("YWJj"); err == nil {
++		t.Fatal("accepted oversized data")
++	}
++	if b, err := s.decodeEarlyData("YWI"); err != nil || string(b) != "ab" {
++		t.Fatal("rejected exact limit")
++	}
++}
+--- a/transport/v2raywebsocket/server.go
++++ b/transport/v2raywebsocket/server.go
+@@ -58,9 +58,10 @@
+ 		server.path = "/" + server.path
+ 	}
+ 	server.httpServer = &http.Server{
++		IdleTimeout:       4 * C.TCPTimeout,
+ 		Handler:           server,
+ 		ReadHeaderTimeout: C.TCPTimeout,
+-		MaxHeaderBytes:    http.DefaultMaxHeaderBytes,
++		MaxHeaderBytes:    64 << 10,
+ 		BaseContext: func(net.Listener) context.Context {
+ 			return ctx
+ 		},
+@@ -71,6 +72,13 @@
+ 	return server, nil
+ }
+ 
++func (s *Server) decodeEarlyData(encoded string) ([]byte, error) {
++	if uint64(base64.RawURLEncoding.DecodedLen(len(encoded))) > uint64(s.maxEarlyData) {
++		return nil, E.New("early data too large")
++	}
++	return base64.RawURLEncoding.DecodeString(encoded)
++}
++
+ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+ 	if s.maxEarlyData == 0 || s.earlyDataHeaderName != "" {
+ 		if request.URL.Path != s.path {
+@@ -86,7 +94,7 @@
+ 	if s.earlyDataHeaderName == "" {
+ 		if strings.HasPrefix(request.URL.RequestURI(), s.path) {
+ 			earlyDataStr := request.URL.RequestURI()[len(s.path):]
+-			earlyData, err = base64.RawURLEncoding.DecodeString(earlyDataStr)
++			earlyData, err = s.decodeEarlyData(earlyDataStr)
+ 		} else {
+ 			s.invalidRequest(writer, request, http.StatusNotFound, E.New("bad path: ", request.URL.Path))
+ 			return
+@@ -98,7 +106,7 @@
+ 		}
+ 		earlyDataStr := request.Header.Get(s.earlyDataHeaderName)
+ 		if earlyDataStr != "" {
+-			earlyData, err = base64.RawURLEncoding.DecodeString(earlyDataStr)
++			earlyData, err = s.decodeEarlyData(earlyDataStr)
+ 		}
+ 	}
+ 	if err != nil {

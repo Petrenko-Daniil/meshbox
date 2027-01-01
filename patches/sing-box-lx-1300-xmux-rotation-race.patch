@@ -1,0 +1,369 @@
+diff --git a/transport/v2rayxhttp/client.go b/transport/v2rayxhttp/client.go
+--- a/transport/v2rayxhttp/client.go
++++ b/transport/v2rayxhttp/client.go
+@@ -273,11 +273,12 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+ 		trace.end(err)
+ 		return nil, err
+ 	}
+-	xmuxClient.addOpenUsage(1)
+-	// lx: SPEC 077 — one release handle for the whole dial. The conn's Close and
+-	// fail share it with this error path, so a raise that fails INSIDE the dial
+-	// (fail already released the slot before the error surfaced here) cannot
+-	// release twice and drive openUsage negative.
++	// lx: SPEC 077 — one release handle for the whole dial. trace.acquire
++	// already incremented openUsage under the pool lock so concurrent rotation
++	// or pool shutdown cannot close the underlying connection before this dial
++	// claims it. The conn's Close and fail share it with this error path, so a
++	// raise that fails INSIDE the dial (fail already released the slot before
++	// the error surfaced here) cannot release twice and drive openUsage negative.
+ 	release := newXmuxRelease(xmuxClient)
+ 	conn, err := c.dialMode(ctx, sessionID, xmuxClient, release, trace)
+ 	if err != nil {
+diff --git a/transport/v2rayxhttp/conntest_lx.go b/transport/v2rayxhttp/conntest_lx.go
+--- a/transport/v2rayxhttp/conntest_lx.go
++++ b/transport/v2rayxhttp/conntest_lx.go
+@@ -160,6 +160,7 @@ func (t *xhttpTrace) reused(c *Client, client *xmuxClient) {
+ func (m *xmuxManager) newDetachedClient() *xmuxClient {
+ 	return &xmuxClient{
+ 		conn:         m.newConn(),
++		openUsage:    1,
+ 		leftUsage:    -1,
+ 		leftRequests: maxInt32,
+ 		createdAt:    timeNow(),
+diff --git a/transport/v2rayxhttp/xmux.go b/transport/v2rayxhttp/xmux.go
+--- a/transport/v2rayxhttp/xmux.go
++++ b/transport/v2rayxhttp/xmux.go
+@@ -506,10 +506,12 @@ func (m *xmuxManager) getContext(ctx context.Context) (*xmuxClient, error) {
+ }
+ 
+ // acquireContext is getContext that also reports whether the connection was
+-// opened for this call (created) or is a pooled one handed out again.
++// opened for this call (created) or is a pooled one handed out again. Both
++// reserve the stream's openUsage slot under m.access so concurrent rotation or
++// pool close cannot tear the connection down before the caller holds it.
+ func (m *xmuxManager) acquireContext(ctx context.Context) (*xmuxClient, bool, error) {
+ 	for {
+-		client, created, wait := m.acquire()
++		client, created, wait := m.acquire(true)
+ 		if client != nil {
+ 			return client, created, nil
+ 		}
+@@ -526,17 +528,16 @@ func (m *xmuxManager) acquireContext(ctx context.Context) (*xmuxClient, bool, er
+ // get returns a connection for a new stream, opening one when the pool cannot
+ // serve it — unless the pool is empty inside the breaker's backoff window, in
+ // which case it returns (nil, remaining wait) and the caller must wait and
+-// retry (lx: SPEC 076; getContext does exactly that). The caller MUST pair a
+-// returned client with addOpenUsage(-1) exactly once, via the release function
+-// returned by Client.acquireXmux.
++// retry (lx: SPEC 076; getContext does exactly that). Unlike getContext, get
++// does not reserve openUsage (unit tests manage openUsage explicitly).
+ func (m *xmuxManager) get() (*xmuxClient, time.Duration) {
+-	client, _, wait := m.acquire()
++	client, _, wait := m.acquire(false)
+ 	return client, wait
+ }
+ 
+-// acquire is get that also reports whether the returned connection was opened
+-// by this call.
+-func (m *xmuxManager) acquire() (*xmuxClient, bool, time.Duration) {
++// acquire is get that optionally reserves openUsage under m.access and reports
++// whether the returned connection was opened by this call.
++func (m *xmuxManager) acquire(reserveUsage bool) (*xmuxClient, bool, time.Duration) {
+ 	m.access.Lock()
+ 	defer m.access.Unlock()
+ 
+@@ -557,7 +558,12 @@ func (m *xmuxManager) acquire() (*xmuxClient, bool, time.Duration) {
+ 		client.close()
+ 	}
+ 
+-	if len(m.clients) == 0 {
++	var (
++		client  *xmuxClient
++		created bool
++	)
++	switch {
++	case len(m.clients) == 0:
+ 		// lx: SPEC 076 — the only backoff-gated branch: an empty pool during the
+ 		// window means the breaker just retired everything, and opening straight
+ 		// away is what the dial storm is made of. The non-empty branches below
+@@ -568,30 +574,35 @@ func (m *xmuxManager) acquire() (*xmuxClient, bool, time.Duration) {
+ 				return nil, false, wait
+ 			}
+ 		}
+-		return m.newClientLocked(), true, 0
+-	}
+-	if m.connections > 0 && len(m.clients) < m.connections {
+-		return m.newClientLocked(), true, 0
+-	}
+-
+-	candidates := m.clients
+-	if m.concurrency > 0 {
+-		candidates = make([]*xmuxClient, 0, len(m.clients))
+-		for _, client := range m.clients {
+-			if client.getOpenUsage() < m.concurrency {
+-				candidates = append(candidates, client)
++		client = m.newClientLocked()
++		created = true
++	case m.connections > 0 && len(m.clients) < m.connections:
++		client = m.newClientLocked()
++		created = true
++	default:
++		candidates := m.clients
++		if m.concurrency > 0 {
++			candidates = make([]*xmuxClient, 0, len(m.clients))
++			for _, c := range m.clients {
++				if c.getOpenUsage() < m.concurrency {
++					candidates = append(candidates, c)
++				}
++			}
++		}
++		if len(candidates) == 0 {
++			client = m.newClientLocked()
++			created = true
++		} else {
++			client = candidates[randIntn(len(candidates))]
++			if client.leftUsage > 0 {
++				client.leftUsage--
+ 			}
+ 		}
+ 	}
+-	if len(candidates) == 0 {
+-		return m.newClientLocked(), true, 0
+-	}
+-
+-	client := candidates[randIntn(len(candidates))]
+-	if client.leftUsage > 0 {
+-		client.leftUsage--
++	if reserveUsage {
++		client.addOpenUsage(1)
+ 	}
+-	return client, false, 0
++	return client, created, 0
+ }
+ 
+ const maxInt32 = int32(^uint32(0) >> 1)
+diff --git a/transport/v2rayxhttp/xmux_test.go b/transport/v2rayxhttp/xmux_test.go
+--- a/transport/v2rayxhttp/xmux_test.go
++++ b/transport/v2rayxhttp/xmux_test.go
+@@ -2,17 +2,20 @@ package v2rayxhttp
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 
+ 	"github.com/sagernet/sing-box/common/tls"
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
++	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
+ )
+ 
+@@ -438,3 +441,200 @@ func TestHTTP2XmuxConnClosesAfterCancelledStream(t *testing.T) {
+ 		time.Sleep(10 * time.Millisecond)
+ 	}
+ }
++
++type raceCheckXmuxConn struct {
++	closed         atomic.Bool
++	active         atomic.Int32
++	maxActive      atomic.Int32
++	closedOnTrip   atomic.Int32
++	totalTrips     atomic.Int32
++	closeOnReqDone bool
++}
++
++func (c *raceCheckXmuxConn) Close() {
++	c.closed.Store(true)
++}
++
++func (c *raceCheckXmuxConn) IsClosed() bool {
++	return c.closed.Load()
++}
++
++func (c *raceCheckXmuxConn) roundTripper() http.RoundTripper {
++	return c
++}
++
++func (c *raceCheckXmuxConn) RoundTrip(req *http.Request) (*http.Response, error) {
++	c.totalTrips.Add(1)
++	if c.closed.Load() {
++		c.closedOnTrip.Add(1)
++		return nil, errors.New("xmux conn closed before stream completed")
++	}
++	cur := c.active.Add(1)
++	for {
++		prev := c.maxActive.Load()
++		if cur <= prev || c.maxActive.CompareAndSwap(prev, cur) {
++			break
++		}
++	}
++	pr, pw := io.Pipe()
++	go func() {
++		_, _ = pw.Write([]byte{1})
++		if c.closeOnReqDone {
++			<-req.Context().Done()
++		}
++		c.active.Add(-1)
++		_ = pw.Close()
++	}()
++	return &http.Response{
++		StatusCode: http.StatusOK,
++		Body:       pr,
++	}, nil
++}
++
++func TestXmuxRotationRace(t *testing.T) {
++	meta, err := normalizeMeta(metaOptions{ScMinPostsIntervalMs: "0"}, modePacketUp)
++	if err != nil {
++		t.Fatalf("normalizeMeta: %v", err)
++	}
++
++	t.Run("concurrent-dial-with-cmax-reuse-1", func(t *testing.T) {
++		var (
++			mu    sync.Mutex
++			conns []*raceCheckXmuxConn
++		)
++		client := &Client{
++			ctx:        context.Background(),
++			scheme:     "https",
++			host:       "example.com",
++			serverAddr: M.ParseSocksaddr("example.com:443"),
++			path:       "/xh",
++			mode:       modePacketUp,
++			meta:       meta,
++			xmux: newXmuxManager(xmuxConfig{
++				maxConcurrency: intRange{4, 4},
++				cMaxReuseTimes: intRange{1, 1},
++			}, func() xmuxConn {
++				conn := &raceCheckXmuxConn{closeOnReqDone: true}
++				mu.Lock()
++				conns = append(conns, conn)
++				mu.Unlock()
++				return conn
++			}),
++		}
++		defer client.Close()
++
++		const workers = 24
++		const iters = 15
++		var wg sync.WaitGroup
++		errCh := make(chan error, workers*iters)
++		for w := 0; w < workers; w++ {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				for i := 0; i < iters; i++ {
++					conn, err := client.DialContext(context.Background())
++					if err != nil {
++						errCh <- err
++						return
++					}
++					// Wait for download RoundTrip to land, then close.
++					buf := make([]byte, 1)
++					_, rerr := conn.Read(buf)
++					_ = conn.Close()
++					if rerr != nil && !errors.Is(rerr, io.EOF) {
++						errCh <- rerr
++						return
++					}
++				}
++			}()
++		}
++		wg.Wait()
++		close(errCh)
++		for err := range errCh {
++			t.Fatalf("concurrent dial failed: %v", err)
++		}
++		_ = client.Close()
++		mu.Lock()
++		defer mu.Unlock()
++		for i, c := range conns {
++			if n := c.closedOnTrip.Load(); n > 0 {
++				t.Fatalf("conn %d saw %d RoundTrip(s) after Close() (premature eviction race)", i, n)
++			}
++			if !c.IsClosed() {
++				t.Fatalf("conn %d still open after all streams closed", i)
++			}
++		}
++	})
++
++	t.Run("concurrent-dial-respects-max-concurrency-1", func(t *testing.T) {
++		var (
++			mu    sync.Mutex
++			conns []*raceCheckXmuxConn
++		)
++		client := &Client{
++			ctx:        context.Background(),
++			scheme:     "https",
++			host:       "example.com",
++			serverAddr: M.ParseSocksaddr("example.com:443"),
++			path:       "/xh",
++			mode:       modePacketUp,
++			meta:       meta,
++			xmux: newXmuxManager(xmuxConfig{
++				maxConcurrency: intRange{1, 1},
++			}, func() xmuxConn {
++				conn := &raceCheckXmuxConn{closeOnReqDone: true}
++				mu.Lock()
++				conns = append(conns, conn)
++				mu.Unlock()
++				return conn
++			}),
++		}
++		defer client.Close()
++
++		const workers = 24
++		start := make(chan struct{})
++		ready := make(chan struct{}, workers)
++		release := make(chan struct{})
++		var wg sync.WaitGroup
++		errCh := make(chan error, workers)
++		for w := 0; w < workers; w++ {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				<-start
++				conn, err := client.DialContext(context.Background())
++				ready <- struct{}{}
++				if err != nil {
++					errCh <- err
++					return
++				}
++				<-release
++				_ = conn.Close()
++			}()
++		}
++		close(start)
++		for i := 0; i < workers; i++ {
++			<-ready
++		}
++		// Give background download RoundTrips a brief moment to enter RoundTrip
++		// while all 24 streams are open concurrently.
++		time.Sleep(50 * time.Millisecond)
++		close(release)
++		wg.Wait()
++		close(errCh)
++		for err := range errCh {
++			t.Fatalf("concurrent dial failed: %v", err)
++		}
++
++		mu.Lock()
++		defer mu.Unlock()
++		if len(conns) != workers {
++			t.Fatalf("opened %d connections for %d concurrent streams with max_concurrency=1, want %d", len(conns), workers, workers)
++		}
++		for i, c := range conns {
++			if max := c.maxActive.Load(); max > 1 {
++				t.Fatalf("conn %d maxActive = %d, want <= 1", i, max)
++			}
++		}
++	})
++}

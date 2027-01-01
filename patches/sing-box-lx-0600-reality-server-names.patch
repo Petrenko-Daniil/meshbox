@@ -1,0 +1,248 @@
+diff --git a/common/tls/reality_server.go b/common/tls/reality_server.go
+index 268f684..5dda81a 100644
+--- a/common/tls/reality_server.go
++++ b/common/tls/reality_server.go
+@@ -98,7 +98,20 @@ func NewRealityServer(ctx context.Context, logger log.ContextLogger, options opt
+ 	tlsConfig.Type = N.NetworkTCP
+ 	tlsConfig.Dest = options.Reality.Handshake.ServerOptions.Build().String()
+ 
+-	tlsConfig.ServerNames = map[string]bool{options.ServerName: true}
++	tlsConfig.ServerNames = make(map[string]bool)
++	if len(options.Reality.ServerNames) > 0 {
++		for _, serverName := range options.Reality.ServerNames {
++			tlsConfig.ServerNames[serverName] = true
++			if tlsConfig.ServerName == "" && serverName != "" {
++				tlsConfig.ServerName = serverName
++			}
++		}
++		if options.ServerName != "" {
++			tlsConfig.ServerNames[options.ServerName] = true
++		}
++	} else {
++		tlsConfig.ServerNames[options.ServerName] = true
++	}
+ 	privateKey, err := base64.RawURLEncoding.DecodeString(options.Reality.PrivateKey)
+ 	if err != nil {
+ 		return nil, E.Cause(err, "decode private key")
+diff --git a/common/tls/reality_server_names_test.go b/common/tls/reality_server_names_test.go
+new file mode 100644
+index 0000000..9584f86
+--- /dev/null
++++ b/common/tls/reality_server_names_test.go
+@@ -0,0 +1,204 @@
++//go:build with_utls
++
++package tls
++
++import (
++	"context"
++	"crypto/ecdh"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	stdtls "crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/base64"
++	"io"
++	"math/big"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
++	"github.com/sagernet/sing/common/logger"
++
++	"github.com/stretchr/testify/require"
++)
++
++func realityTestCert(t *testing.T, dnsNames ...string) stdtls.Certificate {
++	t.Helper()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	require.NoError(t, err)
++	tmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(1),
++		Subject:      pkix.Name{CommonName: dnsNames[0]},
++		DNSNames:     dnsNames,
++		NotBefore:    time.Now().Add(-time.Hour),
++		NotAfter:     time.Now().Add(time.Hour),
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
++	require.NoError(t, err)
++	return stdtls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
++}
++
++func TestRealityServerNamesConfig(t *testing.T) {
++	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	privB64 := base64.RawURLEncoding.EncodeToString(privateKey.Bytes())
++
++	makeConfig := func(serverName string, serverNames []string) *RealityServerConfig {
++		t.Helper()
++		cfg, err := NewRealityServer(context.Background(), logger.NOP(), option.InboundTLSOptions{
++			Enabled:    true,
++			ServerName: serverName,
++			Reality: &option.InboundRealityOptions{
++				Enabled: true,
++				Handshake: option.InboundRealityHandshakeOptions{
++					ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: 443},
++				},
++				PrivateKey:  privB64,
++				ShortID:     badoption.Listable[string]{"0123abcd"},
++				ServerNames: badoption.Listable[string](serverNames),
++			},
++		})
++		require.NoError(t, err)
++		return cfg.(*RealityServerConfig)
++	}
++
++	t.Run("legacy single ServerName", func(t *testing.T) {
++		cfg := makeConfig("one.example", nil)
++		require.Equal(t, "one.example", cfg.ServerName())
++		require.Equal(t, map[string]bool{"one.example": true}, cfg.config.ServerNames)
++	})
++
++	t.Run("multiple Reality.ServerNames without ServerName", func(t *testing.T) {
++		cfg := makeConfig("", []string{"one.example", "two.example"})
++		require.Equal(t, "one.example", cfg.ServerName())
++		require.Equal(t, map[string]bool{"one.example": true, "two.example": true}, cfg.config.ServerNames)
++	})
++
++	t.Run("ServerName combined with Reality.ServerNames", func(t *testing.T) {
++		cfg := makeConfig("primary.example", []string{"alt1.example", "alt2.example"})
++		require.Equal(t, "primary.example", cfg.ServerName())
++		require.Equal(t, map[string]bool{
++			"primary.example": true,
++			"alt1.example":    true,
++			"alt2.example":    true,
++		}, cfg.config.ServerNames)
++	})
++
++	t.Run("both empty preserves upstream default", func(t *testing.T) {
++		cfg := makeConfig("", nil)
++		require.Equal(t, "", cfg.ServerName())
++		require.Equal(t, map[string]bool{"": true}, cfg.config.ServerNames)
++	})
++}
++
++func TestRealityServerNamesHandshake(t *testing.T) {
++	target, err := stdtls.Listen("tcp", "127.0.0.1:0", &stdtls.Config{
++		Certificates: []stdtls.Certificate{realityTestCert(t, "alpha.example", "beta.example", "gamma.example")},
++		MinVersion:   stdtls.VersionTLS13,
++	})
++	require.NoError(t, err)
++	defer target.Close()
++	go func() {
++		for {
++			conn, err := target.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer conn.Close()
++				_, _ = io.Copy(io.Discard, conn)
++			}()
++		}
++	}()
++	targetAddr := target.Addr().(*net.TCPAddr)
++
++	privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
++	require.NoError(t, err)
++	serverConfig, err := NewRealityServer(context.Background(), logger.NOP(), option.InboundTLSOptions{
++		Enabled: true,
++		Reality: &option.InboundRealityOptions{
++			Enabled: true,
++			Handshake: option.InboundRealityHandshakeOptions{
++				ServerOptions: option.ServerOptions{Server: "127.0.0.1", ServerPort: uint16(targetAddr.Port)},
++			},
++			PrivateKey:  base64.RawURLEncoding.EncodeToString(privateKey.Bytes()),
++			ShortID:     badoption.Listable[string]{"0123abcd"},
++			ServerNames: badoption.Listable[string]{"alpha.example", "beta.example"},
++		},
++	})
++	require.NoError(t, err)
++
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer listener.Close()
++	go func() {
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++				defer cancel()
++				tlsConn, err := ServerHandshake(ctx, conn, serverConfig)
++				if err != nil {
++					_ = conn.Close()
++					return
++				}
++				defer tlsConn.Close()
++				_, _ = io.Copy(tlsConn, tlsConn)
++			}()
++		}
++	}()
++
++	pubB64 := base64.RawURLEncoding.EncodeToString(privateKey.PublicKey().Bytes())
++	dialWithSNI := func(sni string) (Conn, error) {
++		clientConfig, err := NewRealityClient(context.Background(), logger.NOP(), sni, option.OutboundTLSOptions{
++			Enabled:    true,
++			ServerName: sni,
++			UTLS:       &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome"},
++			Reality: &option.OutboundRealityOptions{
++				Enabled:   true,
++				PublicKey: pubB64,
++				ShortID:   "0123abcd",
++			},
++		})
++		require.NoError(t, err)
++		tcpConn, err := net.DialTimeout("tcp", listener.Addr().String(), 3*time.Second)
++		require.NoError(t, err)
++		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++		defer cancel()
++		conn, err := clientConfig.(*RealityClientConfig).ClientHandshake(ctx, tcpConn)
++		if err != nil {
++			_ = tcpConn.Close()
++			return nil, err
++		}
++		return conn, nil
++	}
++
++	for _, sni := range []string{"alpha.example", "beta.example"} {
++		t.Run("accept_"+sni, func(t *testing.T) {
++			conn, err := dialWithSNI(sni)
++			require.NoError(t, err)
++			defer conn.Close()
++			msg := []byte("ping-" + sni)
++			_, err = conn.Write(msg)
++			require.NoError(t, err)
++			got := make([]byte, len(msg))
++			_, err = io.ReadFull(conn, got)
++			require.NoError(t, err)
++			require.Equal(t, msg, got)
++		})
++	}
++
++	t.Run("reject_gamma.example", func(t *testing.T) {
++		conn, err := dialWithSNI("gamma.example")
++		if conn != nil {
++			_ = conn.Close()
++		}
++		require.Error(t, err)
++	})
++}
+diff --git a/option/tls.go b/option/tls.go
+index 4851199..fe42e57 100644
+--- a/option/tls.go
++++ b/option/tls.go
+@@ -214,6 +214,7 @@ type InboundRealityOptions struct {
+ 	PrivateKey        string                         `json:"private_key,omitempty"`
+ 	ShortID           badoption.Listable[string]     `json:"short_id,omitempty"`
+ 	MaxTimeDifference badoption.Duration             `json:"max_time_difference,omitempty"`
++	ServerNames       badoption.Listable[string]     `json:"server_names,omitempty"`
+ }
+ 
+ type InboundRealityHandshakeOptions struct {

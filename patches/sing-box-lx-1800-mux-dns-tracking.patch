@@ -1,0 +1,240 @@
+--- a/common/mux/router.go
++++ b/common/mux/router.go
+@@ -9,6 +9,7 @@
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing-mux"
++	"github.com/sagernet/sing-vmess"
+ 	E "github.com/sagernet/sing/common/exceptions"
+ 	"github.com/sagernet/sing/common/logger"
+ 	N "github.com/sagernet/sing/common/network"
+@@ -59,6 +60,8 @@
+ 			return err
+ 		}
+ 		// TODO: check if WithContext is necessary
++		conn = vmess.TrackMux(ctx, conn)
++		defer conn.Close()
+ 		return r.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, adapter.UpstreamMetadata(metadata))
+ 	} else {
+ 		return r.router.RouteConnection(ctx, conn, metadata)
+@@ -76,6 +79,8 @@
+ 			N.CloseOnHandshakeFailure(conn, onClose, err)
+ 			return
+ 		}
++		conn = vmess.TrackMux(ctx, conn)
++		defer conn.Close()
+ 		r.service.NewConnectionEx(adapter.WithContext(ctx, &metadata), conn, metadata.Source, metadata.Destination, onClose)
+ 		return
+ 	}
+--- a/protocol/trojan/inbound.go
++++ b/protocol/trojan/inbound.go
+@@ -15,6 +15,7 @@
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing-box/transport/trojan"
+ 	"github.com/sagernet/sing-box/transport/v2ray"
++	"github.com/sagernet/sing-vmess"
+ 	"github.com/sagernet/sing/common"
+ 	"github.com/sagernet/sing/common/auth"
+ 	E "github.com/sagernet/sing/common/exceptions"
+@@ -31,6 +32,7 @@
+ 
+ type Inbound struct {
+ 	inbound.Adapter
++	muxRouter                adapter.Router
+ 	router                   adapter.ConnectionRouterEx
+ 	logger                   log.ContextLogger
+ 	listener                 *listener.Listener
+@@ -45,10 +47,11 @@
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TrojanInboundOptions) (adapter.Inbound, error) {
+ 	inbound := &Inbound{
+-		Adapter: inbound.NewAdapter(C.TypeTrojan, tag),
+-		router:  router,
+-		logger:  logger,
+-		users:   options.Users,
++		muxRouter: router,
++		Adapter:   inbound.NewAdapter(C.TypeTrojan, tag),
++		router:    router,
++		logger:    logger,
++		users:     options.Users,
+ 	}
+ 	if options.TLS != nil {
+ 		tlsConfig, err := tls.NewServerWithOptions(tls.ServerOptions{
+@@ -178,6 +181,18 @@
+ 		}
+ 		conn = tlsConn
+ 	}
++	ctx = vmess.WithMuxTracker(ctx, func(ctx context.Context, parent net.Conn) net.Conn {
++		meta := metadata
++		meta.Inbound, meta.InboundType = h.Tag(), h.Type()
++		index, _ := auth.UserFromContext[int](ctx)
++		meta.User = h.users[index].Name
++		if tracker, ok := h.muxRouter.(interface {
++			TrackMux(context.Context, net.Conn, adapter.InboundContext) net.Conn
++		}); ok {
++			return tracker.TrackMux(ctx, parent, meta)
++		}
++		return parent
++	})
+ 	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
+ 	if err != nil {
+ 		N.CloseOnHandshakeFailure(conn, onClose, err)
+--- a/protocol/vless/inbound.go
++++ b/protocol/vless/inbound.go
+@@ -19,6 +19,7 @@
+ 	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing-box/transport/v2ray"
++	"github.com/sagernet/sing-vmess"
+ 	"github.com/sagernet/sing-vmess/packetaddr"
+ 	"github.com/sagernet/sing-vmess/vless"
+ 	"github.com/sagernet/sing/common"
+@@ -39,6 +40,7 @@
+ 
+ type Inbound struct {
+ 	inbound.Adapter
++	muxRouter  adapter.Router
+ 	ctx        context.Context
+ 	router     adapter.ConnectionRouterEx
+ 	logger     logger.ContextLogger
+@@ -96,11 +98,12 @@
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VLESSInboundOptions) (adapter.Inbound, error) {
+ 	inbound := &Inbound{
+-		Adapter: inbound.NewAdapter(C.TypeVLESS, tag),
+-		ctx:     ctx,
+-		router:  uot.NewRouter(router, logger),
+-		logger:  logger,
+-		users:   slices.Clone(options.Users),
++		muxRouter: router,
++		Adapter:   inbound.NewAdapter(C.TypeVLESS, tag),
++		ctx:       ctx,
++		router:    uot.NewRouter(router, logger),
++		logger:    logger,
++		users:     slices.Clone(options.Users),
+ 	}
+ 	var err error
+ 	inbound.router, err = mux.NewRouterWithOptions(inbound.router, logger, common.PtrValueOrDefault(options.Multiplex))
+@@ -200,6 +203,18 @@
+ 		}
+ 		conn = tlsConn
+ 	}
++	ctx = vmess.WithMuxTracker(ctx, func(ctx context.Context, parent net.Conn) net.Conn {
++		meta := metadata
++		meta.Inbound, meta.InboundType = h.Tag(), h.Type()
++		key, _ := auth.UserFromContext[string](ctx)
++		_, meta.User = displayVLESSUser(key)
++		if tracker, ok := h.muxRouter.(interface {
++			TrackMux(context.Context, net.Conn, adapter.InboundContext) net.Conn
++		}); ok {
++			return tracker.TrackMux(ctx, parent, meta)
++		}
++		return parent
++	})
+ 	err := h.service.Load().NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
+ 	if err != nil {
+ 		N.CloseOnHandshakeFailure(conn, onClose, err)
+--- a/protocol/vmess/inbound.go
++++ b/protocol/vmess/inbound.go
+@@ -36,6 +36,7 @@
+ 
+ type Inbound struct {
+ 	inbound.Adapter
++	muxRouter adapter.Router
+ 	ctx       context.Context
+ 	router    adapter.ConnectionRouterEx
+ 	logger    logger.ContextLogger
+@@ -48,11 +49,12 @@
+ 
+ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.VMessInboundOptions) (adapter.Inbound, error) {
+ 	inbound := &Inbound{
+-		Adapter: inbound.NewAdapter(C.TypeVMess, tag),
+-		ctx:     ctx,
+-		router:  uot.NewRouter(router, logger),
+-		logger:  logger,
+-		users:   options.Users,
++		muxRouter: router,
++		Adapter:   inbound.NewAdapter(C.TypeVMess, tag),
++		ctx:       ctx,
++		router:    uot.NewRouter(router, logger),
++		logger:    logger,
++		users:     options.Users,
+ 	}
+ 	var err error
+ 	inbound.router, err = mux.NewRouterWithOptions(inbound.router, logger, common.PtrValueOrDefault(options.Multiplex))
+@@ -163,6 +165,18 @@
+ 		}
+ 		conn = tlsConn
+ 	}
++	ctx = vmess.WithMuxTracker(ctx, func(ctx context.Context, parent net.Conn) net.Conn {
++		meta := metadata
++		meta.Inbound, meta.InboundType = h.Tag(), h.Type()
++		index, _ := auth.UserFromContext[int](ctx)
++		meta.User = h.users[index].Name
++		if tracker, ok := h.muxRouter.(interface {
++			TrackMux(context.Context, net.Conn, adapter.InboundContext) net.Conn
++		}); ok {
++			return tracker.TrackMux(ctx, parent, meta)
++		}
++		return parent
++	})
+ 	err := h.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, metadata.Source, onClose)
+ 	if err != nil {
+ 		N.CloseOnHandshakeFailure(conn, onClose, err)
+--- a/route/dns.go
++++ b/route/dns.go
+@@ -15,7 +15,20 @@
+ 	mDNS "github.com/miekg/dns"
+ )
+ 
++// TrackMux uses the same local-session path as DNS without selecting an outbound.
++func (r *Router) TrackMux(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) net.Conn {
++	for _, tracker := range r.trackers {
++		conn = tracker.RoutedConnection(ctx, conn, metadata, nil, nil)
++	}
++	return conn
++}
++
+ func (r *Router) hijackDNSStream(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
++	conn = r.TrackMux(ctx, conn, metadata)
++	defer conn.Close()
++	if c, ok := conn.(interface{ AdmissionDenied() bool }); ok && c.AdmissionDenied() {
++		return net.ErrClosed
++	}
+ 	r.searchProcessInfo(ctx, &metadata)
+ 	err := N.ReportConnHandshakeSuccess(conn, conn)
+ 	if err != nil {
+@@ -31,6 +44,14 @@
+ 
+ func (r *Router) hijackDNSPacket(ctx context.Context, conn N.PacketConn, packetBuffers []*N.PacketBuffer, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) error {
+ 	r.searchProcessInfo(ctx, &metadata)
++	for _, tracker := range r.trackers {
++		conn = tracker.RoutedPacketConnection(ctx, conn, metadata, nil, nil)
++	}
++	defer conn.Close()
++	if c, ok := conn.(interface{ AdmissionDenied() bool }); ok && c.AdmissionDenied() {
++		N.ReleaseMultiPacketBuffer(packetBuffers)
++		return net.ErrClosed
++	}
+ 	err := N.ReportPacketConnHandshakeSuccess(conn, nil)
+ 	if err != nil {
+ 		N.ReleaseMultiPacketBuffer(packetBuffers)
+--- a/transport/trojan/mux.go
++++ b/transport/trojan/mux.go
+@@ -6,6 +6,7 @@
+ 	"net"
+ 	"os"
+ 
++	"github.com/sagernet/sing-vmess"
+ 	"github.com/sagernet/sing/common/buf"
+ 	"github.com/sagernet/sing/common/bufio"
+ 	E "github.com/sagernet/sing/common/exceptions"
+@@ -17,6 +18,8 @@
+ )
+ 
+ func HandleMuxConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, handler Handler, logger logger.ContextLogger, onClose N.CloseHandlerFunc) error {
++	conn = vmess.TrackMux(ctx, conn)
++	defer conn.Close()
+ 	session, err := smux.Server(conn, smuxConfig())
+ 	if err != nil {
+ 		return err

@@ -1,0 +1,46 @@
+diff --git a/common/tlsfragment/conn.go b/common/tlsfragment/conn.go
+index 8355626..681fd4b 100644
+--- a/common/tlsfragment/conn.go
++++ b/common/tlsfragment/conn.go
+@@ -93,21 +93,34 @@ func (c *Conn) writeClientHello(b []byte, prefixLen int, serverName *MyServerNam
+ 	trailing := hello[recordLen:]
+ 	splits := strings.Split(serverName.ServerName, ".")
+ 	currentIndex := serverName.Index
+-	if publicSuffix := publicsuffix.List.PublicSuffix(serverName.ServerName); publicSuffix != "" {
+-		splits = splits[:len(splits)-strings.Count(serverName.ServerName, ".")]
++	if publicSuffix := publicsuffix.List.PublicSuffix(strings.ToLower(serverName.ServerName)); publicSuffix != "" {
++		suffixLabels := strings.Count(publicSuffix, ".") + 1
++		if suffixLabels < len(splits) {
++			splits = splits[:len(splits)-suffixLabels]
++		}
+ 	}
+ 	if len(splits) > 1 && splits[0] == "..." {
+ 		currentIndex += len(splits[0]) + 1
+ 		splits = splits[1:]
+ 	}
++	sniEnd := serverName.Index + len(serverName.ServerName)
+ 	var splitIndexes []int
+ 	for i, split := range splits {
+-		splitAt := rand.Intn(len(split))
+-		splitIndexes = append(splitIndexes, currentIndex+splitAt)
+-		currentIndex += len(split)
+-		if i != len(splits)-1 {
+-			currentIndex++
++		if len(split) > 1 {
++			splitAt := 1 + rand.Intn(len(split)-1)
++			splitIndexes = append(splitIndexes, currentIndex+splitAt)
++		} else if i == len(splits)-1 && len(split) == 1 && currentIndex+1 < sniEnd {
++			splitIndexes = append(splitIndexes, currentIndex+1)
+ 		}
++		currentIndex += len(split) + 1
++	}
++	if len(splitIndexes) == 0 && len(serverName.ServerName) > 1 {
++		splitAt := 1 + rand.Intn(len(serverName.ServerName)-1)
++		splitIndexes = append(splitIndexes, serverName.Index+splitAt)
++	}
++	if len(splitIndexes) == 0 {
++		_, err := c.Conn.Write(b)
++		return err
+ 	}
+ 	var buffer bytes.Buffer
+ 	if c.splitRecord && !c.splitPacket && prefixLen > 0 {

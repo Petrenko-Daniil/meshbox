@@ -1,0 +1,41 @@
+--- /dev/null
++++ b/hysteria2/masquerade_test.go
+@@ -0,0 +1,18 @@
++package hysteria2
++
++import (
++	"net/http/httptest"
++	"testing"
++)
++
++func TestDefaultMasquerade(t *testing.T) {
++	svc, err := NewService[string](ServiceOptions{TLSConfig: testTLS{}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	w := httptest.NewRecorder()
++	svc.masqueradeHandler.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
++	if w.Code != 404 || w.Body.Len() != 0 || w.Header().Get("X-Content-Type-Options") != "" {
++		t.Fatal(w.Result())
++	}
++}
+--- a/hysteria2/service.go
++++ b/hysteria2/service.go
+@@ -105,7 +105,7 @@
+ 		}
+ 	}
+ 	if options.MasqueradeHandler == nil {
+-		options.MasqueradeHandler = http.NotFoundHandler()
++		options.MasqueradeHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
+ 	}
+ 	if len(options.TLSConfig.NextProtos()) == 0 {
+ 		options.TLSConfig.SetNextProtos([]string{http3.NextProtoH3})
+@@ -332,7 +332,7 @@
+ 	if !s.authenticated.Load() {
+ 		defer s.preAuth.Add(-1)
+ 		if s.preAuth.Add(1) > 16 {
+-			http.NotFound(w, r)
++			w.WriteHeader(http.StatusNotFound)
+ 			return
+ 		}
+ 	}

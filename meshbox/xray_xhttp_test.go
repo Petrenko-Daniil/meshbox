@@ -3,8 +3,8 @@
 package meshbox_test
 
 // Loopback interoperability tests against a real Xray binary for VLESS+XHTTP
-// over Reality in both directions, covering stream-up and packet-up (the two
-// modes supported by meshbox's XHTTP server patch).
+// over Reality in both directions, covering stream-up, packet-up, stream-one,
+// and auto.
 
 import (
 	"encoding/json"
@@ -32,7 +32,7 @@ func TestXrayXHTTP(t *testing.T) {
 		uuid      = "4b1c7e2a-8d3f-4a6b-9c5e-1f2a3b4c5d6e"
 		xhttpPath = "/xh"
 	)
-	modes := []string{"stream-up", "packet-up"}
+	modes := []string{"stream-up", "packet-up", "stream-one", "auto"}
 
 	t.Run("meshbox-client-to-xray-server", func(t *testing.T) {
 		camo := startRealityCamouflageServer(t, sni)

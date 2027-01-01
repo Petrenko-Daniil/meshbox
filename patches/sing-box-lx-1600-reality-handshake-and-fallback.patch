@@ -1,0 +1,584 @@
+--- a/common/tls/reality_server.go
++++ b/common/tls/reality_server.go
+@@ -23,6 +23,13 @@
+ 	utls "github.com/metacubex/utls"
+ )
+ 
++const (
++	defaultRealityFallbackIdleTimeout       = 90 * time.Second
++	defaultRealityFallbackLimitAfterBytes   = 2 << 20
++	defaultRealityFallbackLimitBytesPerSec  = 128 << 10
++	defaultRealityFallbackLimitBurstPerSec  = 256 << 10
++)
++
+ var _ ServerConfigCompat = (*RealityServerConfig)(nil)
+ 
+ type RealityServerConfig struct {
+@@ -147,6 +154,17 @@
+ 	tlsConfig.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+ 		return handshakeDialer.DialContext(ctx, network, M.ParseSocksaddr(addr))
+ 	}
++	tlsConfig.FallbackIdleTimeout = defaultRealityFallbackIdleTimeout
++	tlsConfig.LimitFallbackUpload = utls.RealityLimitFallback{
++		AfterBytes:       defaultRealityFallbackLimitAfterBytes,
++		BytesPerSec:      defaultRealityFallbackLimitBytesPerSec,
++		BurstBytesPerSec: defaultRealityFallbackLimitBurstPerSec,
++	}
++	tlsConfig.LimitFallbackDownload = utls.RealityLimitFallback{
++		AfterBytes:       defaultRealityFallbackLimitAfterBytes,
++		BytesPerSec:      defaultRealityFallbackLimitBytesPerSec,
++		BurstBytesPerSec: defaultRealityFallbackLimitBurstPerSec,
++	}
+ 
+ 	if options.ECH != nil && options.ECH.Enabled {
+ 		return nil, E.New("Reality is conflict with ECH")
+@@ -220,6 +238,11 @@
+ }
+ 
+ func (c *RealityServerConfig) ServerHandshake(ctx context.Context, conn net.Conn) (Conn, error) {
++	if _, hasDeadline := ctx.Deadline(); !hasDeadline && c.handshakeTimeout > 0 {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithTimeout(ctx, c.handshakeTimeout)
++		defer cancel()
++	}
+ 	tlsConn, err := utls.RealityServer(ctx, conn, c.config)
+ 	if err != nil {
+ 		return nil, err
+--- /dev/null
++++ b/common/tls/reality_server_test.go
+@@ -0,0 +1,290 @@
++//go:build with_utls
++
++package tls
++
++import (
++	"bufio"
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/base64"
++	"io"
++	"math/big"
++	"net"
++	"net/http"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	utls "github.com/metacubex/utls"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
++)
++
++func testRealityServerConfig(t *testing.T, dest string, dialFn func(ctx context.Context, network, addr string) (net.Conn, error)) *RealityServerConfig {
++	t.Helper()
++	var priv [32]byte
++	if _, err := rand.Read(priv[:]); err != nil {
++		t.Fatal(err)
++	}
++	cfg, err := NewRealityServer(context.Background(), nil, option.InboundTLSOptions{
++		Enabled:          true,
++		ServerName:       "example.com",
++		HandshakeTimeout: badoption.Duration(200 * time.Millisecond),
++		Reality: &option.InboundRealityOptions{
++			Enabled:    true,
++			PrivateKey: base64.RawURLEncoding.EncodeToString(priv[:]),
++			ShortID:    badoption.Listable[string]{"01020304"},
++			Handshake: option.InboundRealityHandshakeOptions{
++				ServerOptions: option.ServerOptions{
++					Server:     "127.0.0.1",
++					ServerPort: 443,
++				},
++			},
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	rc := cfg.(*RealityServerConfig)
++	if dest != "" {
++		rc.config.Dest = dest
++	}
++	if dialFn != nil {
++		rc.config.DialContext = dialFn
++	}
++	return rc
++}
++
++func TestRealityServerDefaults(t *testing.T) {
++	rc := testRealityServerConfig(t, "", nil)
++	if rc.config.FallbackIdleTimeout <= 0 {
++		t.Fatalf("FallbackIdleTimeout = %v, want > 0", rc.config.FallbackIdleTimeout)
++	}
++	if rc.config.LimitFallbackUpload.BytesPerSec == 0 || rc.config.LimitFallbackDownload.BytesPerSec == 0 {
++		t.Fatalf("fallback rate limits not set: up=%+v down=%+v", rc.config.LimitFallbackUpload, rc.config.LimitFallbackDownload)
++	}
++}
++
++func TestRealityServerZeroByteNoDialAndTimeout(t *testing.T) {
++	var dials atomic.Int32
++	rc := testRealityServerConfig(t, "127.0.0.1:1", func(ctx context.Context, network, addr string) (net.Conn, error) {
++		dials.Add(1)
++		return net.DialTimeout(network, addr, time.Second)
++	})
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++
++	done := make(chan error, 1)
++	go func() {
++		conn, err := ln.Accept()
++		if err != nil {
++			done <- err
++			return
++		}
++		_, err = rc.ServerHandshake(context.Background(), conn)
++		done <- err
++	}()
++
++	client, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer client.Close()
++
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("expected handshake timeout error on 0-byte connection")
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("ServerHandshake hung on 0-byte connection")
++	}
++	if got := dials.Load(); got != 0 {
++		t.Fatalf("DialContext called %d times on 0-byte connection, want 0", got)
++	}
++}
++
++func TestRealityServerPartialClientHelloTimeout(t *testing.T) {
++	// Dummy target that accepts and never replies.
++	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer targetLn.Close()
++	go func() {
++		for {
++			c, err := targetLn.Accept()
++			if err != nil {
++				return
++			}
++			defer c.Close()
++		}
++	}()
++
++	rc := testRealityServerConfig(t, targetLn.Addr().String(), func(ctx context.Context, network, addr string) (net.Conn, error) {
++		var d net.Dialer
++		return d.DialContext(ctx, network, addr)
++	})
++	rc.config.FallbackIdleTimeout = 5 * time.Second
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++
++	done := make(chan error, 1)
++	go func() {
++		conn, err := ln.Accept()
++		if err != nil {
++			done <- err
++			return
++		}
++		_, err = rc.ServerHandshake(context.Background(), conn)
++		done <- err
++	}()
++
++	client, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer client.Close()
++	// Send 1 byte of a TLS handshake record and stall.
++	if _, err := client.Write([]byte{0x16}); err != nil {
++		t.Fatal(err)
++	}
++
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("expected timeout error on partial ClientHello")
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("ServerHandshake hung on partial ClientHello")
++	}
++}
++
++func TestRealityServerFallbackClearsReadDeadlineAndIdles(t *testing.T) {
++	// Self-signed TLS 1.3 camouflage HTTP/1.1 keep-alive server.
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(1),
++		Subject:      pkix.Name{CommonName: "example.com"},
++		DNSNames:     []string{"example.com"},
++		NotBefore:    time.Now().Add(-time.Hour),
++		NotAfter:     time.Now().Add(time.Hour),
++		KeyUsage:     x509.KeyUsageDigitalSignature,
++		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
++
++	targetLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
++		Certificates: []tls.Certificate{cert},
++		MinVersion:   tls.VersionTLS13,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	httpSrv := &http.Server{
++		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			w.Header().Set("Content-Type", "text/plain")
++			_, _ = io.WriteString(w, "ok:"+r.URL.Path)
++		}),
++	}
++	go func() { _ = httpSrv.Serve(targetLn) }()
++	defer httpSrv.Close()
++
++	rc := testRealityServerConfig(t, targetLn.Addr().String(), func(ctx context.Context, network, addr string) (net.Conn, error) {
++		var d net.Dialer
++		return d.DialContext(ctx, network, addr)
++	})
++	rc.config.FallbackIdleTimeout = 500 * time.Millisecond
++	rc.config.LimitFallbackUpload = utls.RealityLimitFallback{}
++	rc.config.LimitFallbackDownload = utls.RealityLimitFallback{}
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++
++	hsDone := make(chan error, 1)
++	go func() {
++		conn, err := ln.Accept()
++		if err != nil {
++			hsDone <- err
++			return
++		}
++		// Simulate net/http setting ReadHeaderTimeout (150ms) before RealityServer runs (E-08).
++		_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
++		_, err = rc.ServerHandshake(context.Background(), conn)
++		hsDone <- err
++	}()
++
++	clientConn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
++		ServerName:         "example.com",
++		InsecureSkipVerify: true,
++		MinVersion:         tls.VersionTLS13,
++	})
++	if err != nil {
++		t.Fatalf("fallback TLS dial: %v", err)
++	}
++	defer clientConn.Close()
++
++	br := bufio.NewReader(clientConn)
++	sendGet := func(path string) string {
++		t.Helper()
++		_, err := io.WriteString(clientConn, "GET "+path+" HTTP/1.1\r\nHost: example.com\r\n\r\n")
++		if err != nil {
++			t.Fatalf("write GET %s: %v", path, err)
++		}
++		_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
++		resp, err := http.ReadResponse(br, nil)
++		if err != nil {
++			t.Fatalf("read response %s: %v", path, err)
++		}
++		body, err := io.ReadAll(resp.Body)
++		_ = resp.Body.Close()
++		if err != nil {
++			t.Fatalf("read body %s: %v", path, err)
++		}
++		return string(body)
++	}
++
++	if got := sendGet("/first"); got != "ok:/first" {
++		t.Fatalf("first response = %q, want ok:/first", got)
++	}
++	// Sleep longer than both simulated ReadHeaderTimeout (150ms) and HandshakeTimeout (200ms),
++	// but less than FallbackIdleTimeout (500ms).
++	time.Sleep(300 * time.Millisecond)
++	if got := sendGet("/second"); got != "ok:/second" {
++		t.Fatalf("second keep-alive response = %q, want ok:/second", got)
++	}
++
++	// Now sit idle past FallbackIdleTimeout (500ms): fallback connection must be reaped.
++	select {
++	case err := <-hsDone:
++		if err == nil || !strings.Contains(err.Error(), "REALITY") {
++			t.Fatalf("unexpected fallback return err = %v", err)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("fallback connection was not reaped after FallbackIdleTimeout")
++	}
++}
+--- a/submodules/utls/reality.go
++++ b/submodules/utls/reality.go
+@@ -18,8 +18,10 @@
+ 	"io"
+ 	"math/big"
+ 	"net"
++	"os"
+ 	"runtime"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/metacubex/utls/internal/ratelimit"
+@@ -32,10 +34,30 @@
+ type realityMirrorConn struct {
+ 	*sync.Mutex
+ 	net.Conn
+-	Target net.Conn
++	Target     net.Conn
++	pending    []byte
++	pendingErr error
+ }
+ 
+ func (c *realityMirrorConn) Read(b []byte) (int, error) {
++	if len(c.pending) > 0 {
++		n := copy(b, c.pending)
++		c.pending = c.pending[n:]
++		c.Target.Write(b[:n])
++		if len(c.pending) == 0 && c.pendingErr != nil {
++			err := c.pendingErr
++			c.pendingErr = nil
++			c.Target.Close()
++			return n, err
++		}
++		return n, nil
++	}
++	if c.pendingErr != nil {
++		err := c.pendingErr
++		c.pendingErr = nil
++		c.Target.Close()
++		return 0, err
++	}
+ 	c.Unlock()
+ 	runtime.Gosched()
+ 	n, err := c.Conn.Read(b)
+@@ -111,6 +133,7 @@
+ 
+ 	LimitFallbackUpload   RealityLimitFallback
+ 	LimitFallbackDownload RealityLimitFallback
++	FallbackIdleTimeout   time.Duration
+ 
+ 	Config
+ }
+@@ -130,10 +153,59 @@
+ 		ShortIds:              a.ShortIds,
+ 		LimitFallbackUpload:   a.LimitFallbackUpload,
+ 		LimitFallbackDownload: a.LimitFallbackDownload,
++		FallbackIdleTimeout:   a.FallbackIdleTimeout,
+ 		Config:                *a.Config.Clone(),
+ 	}
+ }
+ 
++type fallbackActivity struct {
++	lastUnixNano atomic.Int64
++	timeout      time.Duration
++}
++
++func (a *fallbackActivity) touch() {
++	a.lastUnixNano.Store(time.Now().UnixNano())
++}
++
++type fallbackIdleConn struct {
++	net.Conn
++	peer     net.Conn
++	activity *fallbackActivity
++}
++
++func (c *fallbackIdleConn) Read(b []byte) (int, error) {
++	for {
++		if c.activity != nil && c.activity.timeout > 0 {
++			_ = c.Conn.SetReadDeadline(time.Now().Add(c.activity.timeout))
++		}
++		n, err := c.Conn.Read(b)
++		if n > 0 && c.activity != nil {
++			c.activity.touch()
++		}
++		if err != nil && c.activity != nil && c.activity.timeout > 0 && errors.Is(err, os.ErrDeadlineExceeded) {
++			last := time.Unix(0, c.activity.lastUnixNano.Load())
++			if time.Since(last) < c.activity.timeout {
++				continue
++			}
++			_ = c.Conn.Close()
++			if c.peer != nil {
++				_ = c.peer.Close()
++			}
++		}
++		return n, err
++	}
++}
++
++func fallbackFinishCopy(dst net.Conn, err error) {
++	if err == nil {
++		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
++			_ = cw.CloseWrite()
++			return
++		}
++	}
++	_ = dst.Close()
++}
++
+ type rateLimitedConn struct {
+ 	net.Conn
+ 	After  int64
+@@ -348,6 +420,24 @@
+ 		config.Log("REALITY remoteAddr: %v", remoteAddr)
+ 	}
+ 
++	handshakeDeadline, hasDeadline := ctx.Deadline()
++	if hasDeadline {
++		_ = conn.SetReadDeadline(handshakeDeadline)
++	}
++	stopPreDial := context.AfterFunc(ctx, func() {
++		_ = conn.SetReadDeadline(time.Now().Add(-time.Second))
++	})
++	var firstBuf [512]byte
++	firstN, firstErr := conn.Read(firstBuf[:])
++	stopPreDial()
++	if firstN == 0 {
++		conn.Close()
++		if firstErr != nil {
++			return nil, errors.New("REALITY: failed to read client hello: " + firstErr.Error())
++		}
++		return nil, errors.New("REALITY: empty initial read")
++	}
++
+ 	target, err := config.DialContext(ctx, config.Type, config.Dest)
+ 	if err != nil {
+ 		conn.Close()
+@@ -356,15 +446,53 @@
+ 
+ 	underlying := conn
+ 
++	var (
++		deadlineMu     sync.Mutex
++		handshakePhase = true
++		timedOut       atomic.Bool
++		fallbackOnce   sync.Once
++	)
++	activity := &fallbackActivity{timeout: config.FallbackIdleTimeout}
++	if hasDeadline {
++		_ = conn.SetDeadline(handshakeDeadline)
++		_ = target.SetDeadline(handshakeDeadline)
++	}
++	stopHandshakeCancel := context.AfterFunc(ctx, func() {
++		deadlineMu.Lock()
++		if handshakePhase {
++			_ = conn.SetDeadline(time.Now().Add(-time.Second))
++			_ = target.SetDeadline(time.Now().Add(-time.Second))
++		}
++		deadlineMu.Unlock()
++	})
++	defer stopHandshakeCancel()
++	exitHandshake := func() {
++		deadlineMu.Lock()
++		if handshakePhase {
++			handshakePhase = false
++			_ = underlying.SetDeadline(time.Time{})
++			_ = target.SetDeadline(time.Time{})
++		}
++		deadlineMu.Unlock()
++	}
++	enterFallback := func() {
++		fallbackOnce.Do(func() {
++			exitHandshake()
++			activity.touch()
++		})
++	}
++
+ 	mutex := new(sync.Mutex)
+ 
+ 	hs := realityServerHandshakeStateTLS13{
+ 		serverHandshakeStateTLS13: serverHandshakeStateTLS13{
+ 			c: &Conn{
+ 				conn: &realityMirrorConn{
+-					Mutex:  mutex,
+-					Conn:   conn,
+-					Target: target,
++					Mutex:      mutex,
++					Conn:       conn,
++					Target:     target,
++					pending:    firstBuf[:firstN],
++					pendingErr: firstErr,
+ 				},
+ 				config: &config.Config,
+ 			},
+@@ -442,11 +570,18 @@
+ 			break
+ 		}
+ 		mutex.Unlock()
+-		if hs.c.conn != conn {
++		if err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
++			timedOut.Store(true)
++			target.Close()
++			conn.Close()
++		} else if hs.c.conn != conn {
+ 			if config.Log != nil && hs.clientHello != nil {
+ 				config.Log("REALITY remoteAddr: %v forwarded SNI: %v", remoteAddr, hs.clientHello.serverName)
+ 			}
+-			io.Copy(target, newRateLimitedConn(underlying, &config.LimitFallbackUpload))
++			enterFallback()
++			src := newRateLimitedConn(&fallbackIdleConn{Conn: underlying, peer: target, activity: activity}, &config.LimitFallbackUpload)
++			_, copyErr := io.Copy(target, src)
++			fallbackFinishCopy(target, copyErr)
+ 		}
+ 		waitGroup.Done()
+ 	}()
+@@ -557,19 +692,25 @@
+ 				break
+ 			}
+ 			hs.c.isHandshakeComplete.Store(true)
++			exitHandshake()
+ 			break
+ 		}
+ 		mutex.Unlock()
+-		if hs.c.out.handshakeLen[0] == 0 { // if the target sent an incorrect Server Hello, or before that
++		if hs.c.out.handshakeLen[0] == 0 && !timedOut.Load() { // if the target sent an incorrect Server Hello, or before that
++			enterFallback()
+ 			if hs.c.conn == conn { // if we processed the Client Hello successfully but the target did not
+ 				waitGroup.Add(1)
+ 				go func() {
+-					io.Copy(target, newRateLimitedConn(underlying, &config.LimitFallbackUpload))
++					src := newRateLimitedConn(&fallbackIdleConn{Conn: underlying, peer: target, activity: activity}, &config.LimitFallbackUpload)
++					_, copyErr := io.Copy(target, src)
++					fallbackFinishCopy(target, copyErr)
+ 					waitGroup.Done()
+ 				}()
+ 			}
+ 			conn.Write(s2cSaved)
+-			io.Copy(underlying, newRateLimitedConn(target, &config.LimitFallbackDownload))
++			src := newRateLimitedConn(&fallbackIdleConn{Conn: target, peer: underlying, activity: activity}, &config.LimitFallbackDownload)
++			_, copyErr := io.Copy(underlying, src)
++			fallbackFinishCopy(underlying, copyErr)
+ 		}
+ 		waitGroup.Done()
+ 	}()

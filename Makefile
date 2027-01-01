@@ -59,20 +59,17 @@ lint: src ## golangci-lint (skipped if not installed)
 	  golangci-lint run --config .golangci.yml --build-tags '$(TAGS)' ./...; \
 	else echo "lint: golangci-lint not installed (make tools), skipped"; fi
 
-# Vision inside sing-vmess trips -race checkptr on an unsafe slice conversion,
-# so TestVision* runs separately with checkptr disabled.
 test: src ## Run tests (full profile, -race)
-	$(GO) test -race -count=1 $(TESTFLAGS) -tags '$(TAGS)' -skip '^TestVision' ./...
-	$(GO) test -race -count=1 $(TESTFLAGS) -tags '$(TAGS)' -gcflags=all=-d=checkptr=0 -run '^TestVision' ./meshbox/
+	$(GO) test -race -count=1 $(TESTFLAGS) -tags '$(TAGS)' ./...
 
 test-profiles: src ## Build and test every profile
 	@for t in '$(CLIENT_TAGS)' '$(SERVER_TAGS)' '$(AWG_TAGS)'; do \
-	  echo "profile: $$t"; $(GO) test -count=1 -short -tags "$$t" -skip '^TestVision' ./... || exit 1; done
+	  echo "profile: $$t"; $(GO) test -count=1 -short -tags "$$t" ./... || exit 1; done
 
 test-xray: src ## Conformance tests against the pinned Xray (tools/fetch-xray.sh)
 	@xray=$$(tools/fetch-xray.sh) || { echo "test-xray: Xray unavailable (offline?)"; exit 1; }; \
 	MESHVPN_XRAY="$$xray" $(GO) test -race -count=1 $(TESTFLAGS) -tags '$(TAGS)' \
-	  -gcflags=all=-d=checkptr=0 -run '^TestXray' -v ./...
+	  -run '^TestXray' -v ./...
 
 secrets: ## Scan git history for secrets (gitleaks)
 	@if command -v gitleaks >/dev/null; then gitleaks git --no-banner --redact --config .gitleaks.toml . ; \

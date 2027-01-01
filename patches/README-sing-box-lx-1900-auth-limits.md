@@ -1,0 +1,1 @@
+Bound VLESS, VMess and Trojan header reads to 15 seconds and 256 pending connections per inbound after transport setup. Release slots on dispatch, fallback and error. Limit HTTP headers, idle time and WebSocket early data. Run TestPendingAuthentication and TestEarlyDataBound with -race.

@@ -96,6 +96,11 @@ if [[ "$force" == "-f" || ! -f "$dest/.meshvpn-stamp" ]] || [[ "$(cat "$dest/.me
     echo "fetch: reset & patch sing-box-lx" >&2
     git -C "$dest" reset -q --hard "$LX_COMMIT"
     git -C "$dest" clean -fdq -e submodules -e .meshvpn-stamp
+    for entry in "${SUBMODULES[@]}"; do
+      IFS='|' read -r sub commit <<<"$entry"
+      git -C "$dest/$sub" reset -q --hard "$commit"
+      git -C "$dest/$sub" clean -fdq
+    done
     apply_patches "$dest" "sing-box-lx"
     lx_stamp_text >"$dest/.meshvpn-stamp"
   else

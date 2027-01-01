@@ -1,0 +1,92 @@
+diff -ruN a/transport/v2rayxhttp/audit_test.go b/transport/v2rayxhttp/audit_test.go
+--- a/transport/v2rayxhttp/audit_test.go	2026-12-31 17:27:10.669780933 +0300
++++ b/transport/v2rayxhttp/audit_test.go	2026-12-31 17:27:17.959981477 +0300
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	"errors"
++	"net"
+ 	"net/http"
+ 	"strings"
+ 	"testing"
+@@ -89,8 +90,8 @@
+ 	for {
+ 		_, err := conn.Write([]byte("payload"))
+ 		if err != nil {
+-			if !errors.Is(err, errUploadStreamEnded) {
+-				t.Fatalf("Write error = %v, want %v", err, errUploadStreamEnded)
++			if !errors.Is(err, errUploadStreamEnded) || !errors.Is(err, net.ErrClosed) {
++				t.Fatalf("Write error = %v, want %v (wrapping net.ErrClosed)", err, errUploadStreamEnded)
+ 			}
+ 			return
+ 		}
+@@ -99,6 +100,53 @@
+ 		}
+ 		time.Sleep(20 * time.Millisecond)
+ 	}
++}
++
++// Deferred 200 OK (patch 0910 / 2300, matching Xray v26.11.9): when the server
++// closes a stream-up upload with HEADERS(200, END_STREAM) without having sent
++// headers earlier, http2 returns http.NoBody so drainAndClose finishes
++// immediately and Write fails with errUploadStreamEnded wrapping net.ErrClosed.
++func TestStreamUpDeferredEndFailsWriteWithErrClosed(t *testing.T) {
++	t.Parallel()
++	closed := make(chan struct{})
++	addr := h2cServer(t, func(w http.ResponseWriter, r *http.Request) {
++		if r.Method == http.MethodGet {
++			w.WriteHeader(http.StatusOK)
++			w.(http.Flusher).Flush()
++			<-closed
++			return
++		}
++		buffer := make([]byte, 16)
++		_, _ = r.Body.Read(buffer)
++		close(closed)
++		w.Header().Set("Cache-Control", "no-store")
++		w.WriteHeader(http.StatusOK)
++	})
++	client := liveH2CClient(t, addr, modeStreamUp)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	conn, err := client.DialContext(ctx)
++	if err != nil {
++		t.Fatalf("DialContext: %v", err)
++	}
++	defer conn.Close()
++	if _, err := conn.Write([]byte("payload")); err != nil {
++		t.Fatalf("initial Write: %v", err)
++	}
++	deadline := time.Now().Add(writeFreeBudget)
++	for {
++		_, err := conn.Write([]byte("after-close"))
++		if err != nil {
++			if !errors.Is(err, errUploadStreamEnded) || !errors.Is(err, net.ErrClosed) {
++				t.Fatalf("Write error = %v, want %v (wrapping net.ErrClosed)", err, errUploadStreamEnded)
++			}
++			return
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("Write keeps succeeding after the server ended the deferred upload response")
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
+ }
+ 
+ // §2 — Xray's GetNormalizedPath: the base path ends in "/" whenever session OR
+diff -ruN a/transport/v2rayxhttp/conn.go b/transport/v2rayxhttp/conn.go
+--- a/transport/v2rayxhttp/conn.go	2026-12-31 17:27:10.669629930 +0300
++++ b/transport/v2rayxhttp/conn.go	2026-12-31 17:27:17.951981302 +0300
+@@ -24,8 +24,10 @@
+ var packetUpPostTimeout = C.TCPTimeout
+ 
+ // errUploadStreamEnded is what a stream-up Write reports once the server has
+-// ended the upload response (lx: SPEC 142).
+-var errUploadStreamEnded = E.New("v2ray-xhttp: upload stream ended by server")
++// ended the upload response (lx: SPEC 142). It wraps net.ErrClosed so callers
++// classifying closed or stale connections (E.IsClosed, keep-alive probes)
++// treat a server-ended upload stream as closed rather than a hard failure.
++var errUploadStreamEnded = E.Cause(net.ErrClosed, "v2ray-xhttp: upload stream ended by server")
+ 
+ // transportContext is the transport-lifetime context conn-scoped request
+ // contexts derive from (lx: SPEC 072). NewClient always sets c.ctx; the

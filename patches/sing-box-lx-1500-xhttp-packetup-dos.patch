@@ -1,0 +1,529 @@
+--- a/transport/v2rayxhttp/server.go
++++ b/transport/v2rayxhttp/server.go
+@@ -783,13 +783,13 @@
+ 		s.reject(writer, request, http.StatusBadRequest, "bad seq: ", seqStr)
+ 		return
+ 	}
+-	metaPayload, status, err := s.readUplinkMeta(request)
++	metaDecodedLen, err := s.uplinkMetaDecodedBound(request)
+ 	if err != nil {
+-		s.reject(writer, request, status, err)
++		s.reject(writer, request, http.StatusRequestEntityTooLarge, err)
+ 		return
+ 	}
+-	if (s.meta.uplinkDataPlacement == placementAuto || s.meta.uplinkDataPlacement == placementBody) &&
+-		request.ContentLength > int64(s.maxEachPost-len(metaPayload)) {
++	bodyPlacement := s.meta.uplinkDataPlacement == placementAuto || s.meta.uplinkDataPlacement == placementBody
++	if bodyPlacement && request.ContentLength > int64(s.maxEachPost-metaDecodedLen) {
+ 		s.reject(writer, request, http.StatusRequestEntityTooLarge, E.New("upload too large: ", request.ContentLength))
+ 		return
+ 	}
+@@ -798,7 +798,40 @@
+ 		s.reject(writer, request, http.StatusServiceUnavailable, err)
+ 		return
+ 	}
+-	payload, bodyLength, reserved, status, err := s.readUplinkBody(request, metaPayload, session.allowsGlobalBypass(seq))
++	releaseBypass, allowBypass := session.claimGlobalBypass(seq)
++	if releaseBypass != nil {
++		defer releaseBypass()
++	}
++	if !allowBypass {
++		expected := int64(metaDecodedLen)
++		if bodyPlacement && request.ContentLength > 0 {
++			expected += request.ContentLength
++		}
++		if (expected > 0 && s.globalBufferedBytes.Load()+expected > int64(s.maxGlobalBufferedBytes)) ||
++			(bodyPlacement && request.ContentLength < 0 && metaDecodedLen == 0 && s.globalBufferedBytes.Load() >= int64(s.maxGlobalBufferedBytes)) {
++			if created {
++				session.closeIfUnused()
++			}
++			s.reject(writer, request, http.StatusServiceUnavailable, errTooManyBufferedBytes)
++			return
++		}
++	}
++	metaPayload, status, err := s.readUplinkMeta(request)
++	if err != nil {
++		if created {
++			session.closeIfUnused()
++		}
++		s.reject(writer, request, status, err)
++		return
++	}
++	if bodyPlacement && request.ContentLength > int64(s.maxEachPost-len(metaPayload)) {
++		if created {
++			session.closeIfUnused()
++		}
++		s.reject(writer, request, http.StatusRequestEntityTooLarge, E.New("upload too large: ", request.ContentLength))
++		return
++	}
++	payload, bodyLength, reserved, status, err := s.readUplinkBody(writer, request, session, metaPayload, allowBypass)
+ 	if err != nil {
+ 		if created {
+ 			session.closeIfUnused()
+@@ -824,8 +857,51 @@
+ 	writer.WriteHeader(http.StatusOK)
+ }
+ 
+-// readUplinkMeta extracts packet-up header/cookie chunks before a session is
+-// created so malformed or oversized metadata cannot allocate a session slot.
++// uplinkMetaDecodedBound checks the encoded size of packet-up header/cookie
++// chunks without allocating or base64-decoding, returning an upper bound on
++// their combined decoded byte length.
++func (s *Server) uplinkMetaDecodedBound(request *http.Request) (int, error) {
++	placement := s.meta.uplinkDataPlacement
++	key := s.meta.uplinkDataKey
++	maxEncoded := base64.RawURLEncoding.EncodedLen(s.maxEachPost)
++	totalDecoded := 0
++	if placement == placementAuto || placement == placementHeader {
++		encodedLen := 0
++		for i := 0; ; i++ {
++			chunk := request.Header.Get(key + "-" + strconv.Itoa(i))
++			if chunk == "" {
++				break
++			}
++			encodedLen += len(chunk)
++			if encodedLen > maxEncoded {
++				return 0, E.New("upload too large")
++			}
++		}
++		totalDecoded += base64.RawURLEncoding.DecodedLen(encodedLen)
++	}
++	if placement == placementAuto || placement == placementCookie {
++		encodedLen := 0
++		remainingEncoded := base64.RawURLEncoding.EncodedLen(s.maxEachPost - totalDecoded)
++		for i := 0; ; i++ {
++			cookie, err := request.Cookie(key + "_" + strconv.Itoa(i))
++			if err != nil {
++				break
++			}
++			encodedLen += len(cookie.Value)
++			if encodedLen > remainingEncoded {
++				return 0, E.New("upload too large")
++			}
++		}
++		totalDecoded += base64.RawURLEncoding.DecodedLen(encodedLen)
++	}
++	if totalDecoded > s.maxEachPost {
++		return 0, E.New("upload too large: ", totalDecoded)
++	}
++	return totalDecoded, nil
++}
++
++// readUplinkMeta extracts packet-up header/cookie chunks while bounding total
++// decoded payload to s.maxEachPost across both headers and cookies.
+ func (s *Server) readUplinkMeta(request *http.Request) (payload []byte, status int, err error) {
+ 	placement := s.meta.uplinkDataPlacement
+ 	key := s.meta.uplinkDataKey
+@@ -849,13 +925,15 @@
+ 	}
+ 	if placement == placementAuto || placement == placementCookie {
+ 		var encoded strings.Builder
++		remaining := s.maxEachPost - len(payload)
++		maxCookieEncoded := base64.RawURLEncoding.EncodedLen(remaining)
+ 		for i := 0; ; i++ {
+ 			cookie, err := request.Cookie(key + "_" + strconv.Itoa(i))
+ 			if err != nil {
+ 				break
+ 			}
+ 			encoded.WriteString(cookie.Value)
+-			if encoded.Len() > base64.RawURLEncoding.EncodedLen(s.maxEachPost) {
++			if encoded.Len() > maxCookieEncoded {
+ 				return nil, http.StatusRequestEntityTooLarge, E.New("upload too large")
+ 			}
+ 		}
+@@ -871,10 +949,11 @@
+ 	return payload, 0, nil
+ }
+ 
+-// readUplinkBody reads the packet-up request body while charging all buffered
+-// bytes against s.maxGlobalBufferedBytes (unless allowGlobalBypass is set so a
+-// session's next expected seq can drain an already full buffer).
+-func (s *Server) readUplinkBody(request *http.Request, metaPayload []byte, allowGlobalBypass bool) (payload []byte, bodyLength int, reserved int, status int, err error) {
++// readUplinkBody reads the packet-up request body incrementally, charging
++// globalBufferedBytes only as bytes actually arrive and bounding the read by a
++// deadline and session closure so stalled clients cannot lock global quota or
++// pre-allocate Content-Length in memory.
++func (s *Server) readUplinkBody(writer http.ResponseWriter, request *http.Request, session *serverSession, metaPayload []byte, allowGlobalBypass bool) (payload []byte, bodyLength int, reserved int, status int, err error) {
+ 	reserve := func(n int) bool {
+ 		if n <= 0 {
+ 			return true
+@@ -903,52 +982,92 @@
+ 	if request.Body == nil || request.ContentLength == 0 {
+ 		return metaPayload, 0, reserved, 0, nil
+ 	}
+-	var body []byte
+-	if request.ContentLength > 0 {
+-		n := int(request.ContentLength)
+-		if !reserve(n) {
++	if !allowGlobalBypass {
++		if request.ContentLength > 0 && s.globalBufferedBytes.Load()+request.ContentLength > int64(s.maxGlobalBufferedBytes) {
+ 			s.releaseGlobalBytes(reserved)
+ 			return nil, 0, 0, http.StatusServiceUnavailable, errTooManyBufferedBytes
+ 		}
+-		reserved += n
+-		body = make([]byte, n)
+-		if _, readErr := io.ReadFull(request.Body, body); readErr != nil {
++		if request.ContentLength < 0 && s.globalBufferedBytes.Load() >= int64(s.maxGlobalBufferedBytes) {
+ 			s.releaseGlobalBytes(reserved)
+-			return nil, 0, 0, http.StatusBadRequest, E.Cause(readErr, "read body")
+-		}
+-		var extra [1]byte
+-		extraN, extraErr := request.Body.Read(extra[:])
+-		if extraN > 0 {
+-			s.releaseGlobalBytes(reserved)
+-			return nil, 0, 0, http.StatusRequestEntityTooLarge, E.New("upload too large: ", n+extraN)
+-		}
+-		if extraErr != nil && extraErr != io.EOF {
+-			s.releaseGlobalBytes(reserved)
+-			return nil, 0, 0, http.StatusBadRequest, E.Cause(extraErr, "read body")
++			return nil, 0, 0, http.StatusServiceUnavailable, errTooManyBufferedBytes
+ 		}
++	}
++
++	timeout := s.sessionTimeout
++	if !session.isHandshakeDone() {
++		timeout = s.preHandshakeTimeout
++	}
++	rc := http.NewResponseController(writer)
++	deadlineSet := rc.SetReadDeadline(time.Now().Add(timeout)) == nil
++	readDone := make(chan struct{})
++	watchDone := make(chan struct{})
++	if deadlineSet {
++		go func() {
++			defer close(watchDone)
++			select {
++			case <-readDone:
++			case <-session.done:
++				_ = rc.SetReadDeadline(time.Now().Add(-time.Second))
++			case <-request.Context().Done():
++				_ = rc.SetReadDeadline(time.Now().Add(-time.Second))
++			}
++		}()
+ 	} else {
+-		scratch := make([]byte, min(streamUpReadSize, remaining+1))
+-		for {
+-			n, readErr := request.Body.Read(scratch)
+-			if n > 0 {
+-				if len(body)+n > remaining {
+-					s.releaseGlobalBytes(reserved)
+-					return nil, 0, 0, http.StatusRequestEntityTooLarge, E.New("upload too large: ", len(body)+n)
+-				}
+-				if !reserve(n) {
+-					s.releaseGlobalBytes(reserved)
+-					return nil, 0, 0, http.StatusServiceUnavailable, errTooManyBufferedBytes
+-				}
+-				reserved += n
+-				body = append(body, scratch[:n]...)
++		close(watchDone)
++	}
++	stopWatch := func(clearDeadline bool) {
++		close(readDone)
++		<-watchDone
++		if deadlineSet {
++			if clearDeadline {
++				_ = rc.SetReadDeadline(time.Time{})
++			} else if request.ProtoMajor == 1 {
++				writer.Header().Set("Connection", "close")
+ 			}
+-			if readErr == io.EOF {
+-				break
++		}
++	}
++
++	maxChunk := remaining + 1
++	if request.ContentLength > 0 && int(request.ContentLength)+1 < maxChunk {
++		maxChunk = int(request.ContentLength) + 1
++	}
++	scratch := make([]byte, min(initialStreamReadSize, maxChunk))
++	var body []byte
++	for {
++		n, readErr := request.Body.Read(scratch)
++		if n > 0 {
++			if len(body)+n > remaining || (request.ContentLength > 0 && int64(len(body)+n) > request.ContentLength) {
++				stopWatch(false)
++				s.releaseGlobalBytes(reserved)
++				return nil, 0, 0, http.StatusRequestEntityTooLarge, E.New("upload too large: ", len(body)+n)
+ 			}
+-			if readErr != nil {
++			if !reserve(n) {
++				stopWatch(false)
+ 				s.releaseGlobalBytes(reserved)
+-				return nil, 0, 0, http.StatusBadRequest, E.Cause(readErr, "read body")
++				return nil, 0, 0, http.StatusServiceUnavailable, errTooManyBufferedBytes
+ 			}
++			reserved += n
++			body = append(body, scratch[:n]...)
++			if len(scratch) < min(streamUpReadSize, maxChunk) && n == len(scratch) {
++				scratch = make([]byte, min(streamUpReadSize, maxChunk))
++			}
++		}
++		if readErr == io.EOF {
++			if request.ContentLength > 0 && int64(len(body)) != request.ContentLength {
++				stopWatch(false)
++				s.releaseGlobalBytes(reserved)
++				return nil, 0, 0, http.StatusBadRequest, E.Cause(io.ErrUnexpectedEOF, "read body")
++			}
++			stopWatch(true)
++			break
++		}
++		if readErr != nil {
++			stopWatch(false)
++			s.releaseGlobalBytes(reserved)
++			if errors.Is(readErr, os.ErrDeadlineExceeded) {
++				return nil, 0, 0, http.StatusRequestTimeout, E.Cause(readErr, "read body timeout")
++			}
++			return nil, 0, 0, http.StatusBadRequest, E.Cause(readErr, "read body")
+ 		}
+ 	}
+ 	bodyLength = len(body)
+--- a/transport/v2rayxhttp/server_session.go
++++ b/transport/v2rayxhttp/server_session.go
+@@ -55,6 +55,7 @@
+ 	handshakeDone       bool
+ 	preHandshakeTracked bool
+ 	preHandshakeSource  string
++	bypassInFlight      bool
+ 	uploadEOF           bool
+ 	downloading         bool
+ 	closed              bool
+@@ -210,14 +211,29 @@
+ 	return s.pendingCount < s.maxPackets && s.buffered+s.pendingBytes+n <= s.maxBytes
+ }
+ 
+-func (s *serverSession) allowsGlobalBypass(seq uint64) bool {
++// claimGlobalBypass grants at most one in-flight packet-up request on an
++// authenticated session the right to bypass maxGlobalBufferedBytes for the
++// session's currently needed nextSeq so an already-buffered session can drain.
++// Unauthenticated (!handshakeDone) sessions are never allowed to bypass the
++// global buffer cap.
++func (s *serverSession) claimGlobalBypass(seq uint64) (func(), bool) {
+ 	s.access.Lock()
+ 	defer s.access.Unlock()
+-	if s.closed || s.buffered == 0 || seq != s.nextSeq {
+-		return false
++	if s.closed || !s.handshakeDone || s.buffered == 0 || seq != s.nextSeq || s.bypassInFlight {
++		return nil, false
++	}
++	if _, dup := s.packets[seq]; dup {
++		return nil, false
+ 	}
+-	_, dup := s.packets[seq]
+-	return !dup
++	s.bypassInFlight = true
++	var once sync.Once
++	return func() {
++		once.Do(func() {
++			s.access.Lock()
++			s.bypassInFlight = false
++			s.access.Unlock()
++		})
++	}, true
+ }
+ 
+ func (s *serverSession) closeIfUnused() bool {
+--- a/transport/v2rayxhttp/server_test.go
++++ b/transport/v2rayxhttp/server_test.go
+@@ -1710,12 +1710,23 @@
+ 			t.Fatalf("SessionCount after chunked reject = %d, want 2", got)
+ 		}
+ 
+-		// Next expected seq on an existing buffered session still gets through so
+-		// the session can drain and free global buffer space.
+-		if got := ts.status(t, http.MethodPost, "/xh/ga/0", make([]byte, 1000)); got != http.StatusOK {
+-			t.Fatalf("ga seq 0 (drain unblock): %d, want 200", got)
++		// Unauthenticated (!handshakeDone) session must NOT bypass global buffer cap.
++		if got := ts.status(t, http.MethodPost, "/xh/ga/0", make([]byte, 1000)); got != http.StatusServiceUnavailable {
++			t.Fatalf("unauthenticated ga seq 0 status = %d, want 503", got)
+ 		}
++
++		// Once ga has completed its handshake (download attached and handler returned),
++		// its next expected seq gets single-flight bypass so it can drain and free global space.
+ 		connA, _ := ts.openDownload(t, "ga")
++		waitFor(t, "ga handshaken", func() bool {
++			ts.access.Lock()
++			s := ts.sessions["ga"]
++			ts.access.Unlock()
++			return s != nil && s.isHandshakeDone()
++		})
++		if got := ts.status(t, http.MethodPost, "/xh/ga/0", make([]byte, 1000)); got != http.StatusOK {
++			t.Fatalf("authenticated ga seq 0 (drain unblock): %d, want 200", got)
++		}
+ 		readN(t, connA, 2000)
+ 		_ = connA.Close()
+ 		waitFor(t, "ga removed", func() bool { return ts.SessionCount() == 1 })
+@@ -1924,3 +1935,175 @@
+ 		}
+ 	})
+ }
++
++func TestServerPacketUpStallAndBypassDoS(t *testing.T) {
++	pad := strings.Repeat("0", 150)
++
++	t.Run("stalled-body-no-global-lock-and-timeout", func(t *testing.T) {
++		origGlobal := defaultServerMaxGlobalBufferedBytes
++		defaultServerMaxGlobalBufferedBytes = 2000
++		t.Cleanup(func() { defaultServerMaxGlobalBufferedBytes = origGlobal })
++
++		ts := newTestServer(t, option.V2RayXHTTPOptions{
++			Mode:                   modePacketUp,
++			ServerMaxBufferedBytes: 1000,
++			ScMaxEachPostBytes:     "1000",
++			ServerSessionTimeout:   badoption.Duration(250 * time.Millisecond),
++		})
++
++		// Open 4 concurrent raw HTTP/1.1 requests each declaring Content-Length: 1000
++		// (total 4000 > global cap 2000) and sending 0 bytes of body.
++		addr := ts.http.Listener.Addr().String()
++		tlsCfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}}
++		conns := make([]net.Conn, 4)
++		for i := range conns {
++			c, err := tls.Dial("tcp", addr, tlsCfg)
++			if err != nil {
++				t.Fatalf("dial %d: %v", i, err)
++			}
++			conns[i] = c
++			defer c.Close()
++			req := "POST /xh/stall" + strconv.Itoa(i) + "/0 HTTP/1.1\r\n" +
++				"Host: example.com\r\n" +
++				"Referer: https://example.com/xh/?x_padding=" + pad + "\r\n" +
++				"Content-Length: 1000\r\n\r\n"
++			if _, err := io.WriteString(c, req); err != nil {
++				t.Fatalf("write headers %d: %v", i, err)
++			}
++		}
++
++		// Wait until sessions are admitted and readUplinkBody is blocked on Read.
++		waitFor(t, "stalled sessions admitted", func() bool {
++			return ts.SessionCount() == 4
++		})
++
++		// Stalled bodies must not reserve Content-Length in globalBufferedBytes.
++		if got := ts.globalBufferedBytes.Load(); got != 0 {
++			t.Fatalf("globalBufferedBytes while bodies stalled = %d, want 0", got)
++		}
++		// A legitimate client upload must still succeed (not 503).
++		if got := ts.status(t, http.MethodPost, "/xh/legit/0", make([]byte, 500)); got != http.StatusOK {
++			t.Fatalf("legit upload while attackers stalled: %d, want 200", got)
++		}
++		legitConn, _ := ts.openDownload(t, "legit")
++		readN(t, legitConn, 500)
++		_ = legitConn.Close()
++
++		// All stalled requests must time out (408) and free sessions.
++		for i, c := range conns {
++			_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
++			buf := make([]byte, 256)
++			n, err := c.Read(buf)
++			if err != nil && n == 0 {
++				t.Fatalf("read response %d: %v", i, err)
++			}
++			if !strings.Contains(string(buf[:n]), "408") {
++				t.Fatalf("stalled response %d = %q, want 408", i, string(buf[:n]))
++			}
++		}
++		waitFor(t, "all sessions cleaned up", func() bool { return ts.SessionCount() == 0 })
++		if got := ts.globalBufferedBytes.Load(); got != 0 {
++			t.Fatalf("globalBufferedBytes after timeout = %d, want 0", got)
++		}
++	})
++
++	t.Run("bypass-single-flight-only", func(t *testing.T) {
++		origGlobal := defaultServerMaxGlobalBufferedBytes
++		defaultServerMaxGlobalBufferedBytes = 1000
++		t.Cleanup(func() { defaultServerMaxGlobalBufferedBytes = origGlobal })
++
++		ts := newTestServer(t, option.V2RayXHTTPOptions{
++			Mode:                   modePacketUp,
++			ServerMaxBufferedBytes: 1000,
++			ScMaxEachPostBytes:     "1000",
++			ServerSessionTimeout:   badoption.Duration(2 * time.Second),
++		})
++
++		// Establish an authenticated session and fill globalBufferedBytes with seq 1.
++		connA, _ := ts.openDownload(t, "sf")
++		defer connA.Close()
++		waitFor(t, "sf handshaken", func() bool {
++			ts.access.Lock()
++			s := ts.sessions["sf"]
++			ts.access.Unlock()
++			return s != nil && s.isHandshakeDone()
++		})
++		if got := ts.status(t, http.MethodPost, "/xh/sf/1", make([]byte, 1000)); got != http.StatusOK {
++			t.Fatalf("sf seq 1: %d, want 200", got)
++		}
++
++		// Start first seq 0 request that claims single-flight bypass and stalls mid-body.
++		addr := ts.http.Listener.Addr().String()
++		tlsCfg := &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}}
++		c1, err := tls.Dial("tcp", addr, tlsCfg)
++		if err != nil {
++			t.Fatalf("dial c1: %v", err)
++		}
++		defer c1.Close()
++		req1 := "POST /xh/sf/0 HTTP/1.1\r\n" +
++			"Host: example.com\r\n" +
++			"Referer: https://example.com/xh/?x_padding=" + pad + "\r\n" +
++			"Content-Length: 500\r\n\r\n" + strings.Repeat("a", 10)
++		if _, err := io.WriteString(c1, req1); err != nil {
++			t.Fatalf("write c1: %v", err)
++		}
++		waitFor(t, "c1 claimed bypass", func() bool {
++			ts.access.Lock()
++			s := ts.sessions["sf"]
++			ts.access.Unlock()
++			if s == nil {
++				return false
++			}
++			s.access.Lock()
++			defer s.access.Unlock()
++			return s.bypassInFlight
++		})
++
++		// Second concurrent seq 0 request must NOT bypass and must get 503.
++		if got := ts.status(t, http.MethodPost, "/xh/sf/0", make([]byte, 500)); got != http.StatusServiceUnavailable {
++			t.Fatalf("second concurrent bypass status = %d, want 503", got)
++		}
++
++		// Finish c1 and verify session drains cleanly with globalBufferedBytes == 0.
++		if _, err := io.WriteString(c1, strings.Repeat("b", 490)); err != nil {
++			t.Fatalf("finish c1: %v", err)
++		}
++		_ = c1.SetReadDeadline(time.Now().Add(3 * time.Second))
++		buf := make([]byte, 256)
++		n, err := c1.Read(buf)
++		if err != nil && n == 0 {
++			t.Fatalf("read c1 response: %v", err)
++		}
++		if !strings.Contains(string(buf[:n]), "200") {
++			t.Fatalf("c1 response = %q, want 200", string(buf[:n]))
++		}
++		readN(t, connA, 1500)
++		_ = connA.Close()
++		waitFor(t, "sf removed", func() bool { return ts.SessionCount() == 0 })
++		if got := ts.globalBufferedBytes.Load(); got != 0 {
++			t.Fatalf("globalBufferedBytes after drain = %d, want 0", got)
++		}
++	})
++
++	t.Run("header-plus-cookie-meta-bounded-before-session", func(t *testing.T) {
++		ts := newTestServer(t, option.V2RayXHTTPOptions{
++			Mode:               modePacketUp,
++			ScMaxEachPostBytes: "100",
++		})
++		// 60 bytes in header + 60 bytes in cookie = 120 > maxEachPost (100).
++		chunk := strings.Repeat("A", 80) // 80 base64 chars -> 60 decoded bytes
++		req := httptest.NewRequest(http.MethodPost, "https://example.com/xh/metaover/0", nil)
++		req.RemoteAddr = "198.51.100.88:1234"
++		req.Header.Set("Referer", "https://example.com/xh/?x_padding="+pad)
++		req.Header.Set("X-Data-0", chunk)
++		req.AddCookie(&http.Cookie{Name: "X-Data_0", Value: chunk})
++		rec := httptest.NewRecorder()
++		ts.ServeHTTP(rec, req)
++		if rec.Code != http.StatusRequestEntityTooLarge {
++			t.Fatalf("combined header+cookie over maxEachPost status = %d, want 413", rec.Code)
++		}
++		if got := ts.SessionCount(); got != 0 {
++			t.Fatalf("SessionCount = %d, want 0", got)
++		}
++	})
++}

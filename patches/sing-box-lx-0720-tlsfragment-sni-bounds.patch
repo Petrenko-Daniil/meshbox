@@ -1,0 +1,47 @@
+diff --git a/common/tlsfragment/index.go b/common/tlsfragment/index.go
+index 411587f..2c506d0 100644
+--- a/common/tlsfragment/index.go
++++ b/common/tlsfragment/index.go
+@@ -91,15 +91,12 @@ func indexTLSServerNameFromHandshake(handshake []byte) *MyServerName {
+ }
+ 
+ func indexTLSServerNameFromExtensions(exs []byte) *MyServerName {
+-	if len(exs) == 0 {
+-		return nil
+-	}
+ 	if len(exs) < extensionsHeaderLen {
+ 		return nil
+ 	}
+ 	exsLen := uint16(exs[0])<<8 | uint16(exs[1])
+ 	exs = exs[extensionsHeaderLen:]
+-	if len(exs) < int(exsLen) {
++	if len(exs) != int(exsLen) {
+ 		return nil
+ 	}
+ 	for currentIndex := extensionsHeaderLen; len(exs) > 0; {
+@@ -118,17 +115,24 @@ func indexTLSServerNameFromExtensions(exs []byte) *MyServerName {
+ 			if len(sex) < sniExtensionHeaderLen {
+ 				return nil
+ 			}
++			sniListLen := uint16(sex[0])<<8 | uint16(sex[1])
++			if 2+int(sniListLen) != len(sex) || int(sniListLen) < 3 {
++				return nil
++			}
+ 			sniType := sex[2]
+ 			if sniType != sniNameDNSHostnameType {
+ 				return nil
+ 			}
+ 			sniLen := uint16(sex[3])<<8 | uint16(sex[4])
+ 			sex = sex[sniExtensionHeaderLen:]
++			if int(sniLen) > len(sex) {
++				return nil
++			}
+ 
+ 			return &MyServerName{
+ 				Index:      currentIndex + extensionHeaderLen + sniExtensionHeaderLen,
+ 				Length:     int(sniLen),
+-				ServerName: string(sex),
++				ServerName: string(sex[:int(sniLen)]),
+ 			}
+ 		}
+ 		exs = exs[4+exLen:]

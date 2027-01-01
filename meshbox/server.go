@@ -1,6 +1,7 @@
 package meshbox
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	C "github.com/sagernet/sing-box/constant"
@@ -64,7 +66,7 @@ type Server struct {
 	box     *Box
 	tracker *sessionTracker
 
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	routingMu sync.Mutex // serializes ApplyRouting and Close without holding mu during StartOutbound/ReplaceRules
 	started   bool
 	starting  bool
@@ -72,13 +74,17 @@ type Server struct {
 	closed    bool
 	entries   map[string]managedEntry
 	users     map[string][]User
+	userIndex map[string]map[string]struct{} // allowed credential names per inbound tag, mirrors users
 	awgPeer   map[string][]AWGPeer
 	// awgIPs maps endpoint tag -> peer prefix -> userKey for session attribution.
-	awgIPs map[string][]awgPrefixOwner
+	awgIPs   map[string][]awgPrefixOwner
+	awgUsers map[string]map[string]struct{}           // allowed userKeys per endpoint tag, mirrors awgIPs
+	awgExact map[string]map[netip.Addr]awgPrefixOwner // exact /32 and /128 winners per endpoint tag, mirrors awgIPs
 }
 
 type awgPrefixOwner struct {
 	prefix  netip.Prefix
+	peer    string
 	userKey string
 }
 
@@ -108,11 +114,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		box:     b,
-		entries: make(map[string]managedEntry),
-		users:   make(map[string][]User),
-		awgPeer: make(map[string][]AWGPeer),
-		awgIPs:  make(map[string][]awgPrefixOwner),
+		box:       b,
+		entries:   make(map[string]managedEntry),
+		users:     make(map[string][]User),
+		userIndex: make(map[string]map[string]struct{}),
+		awgPeer:   make(map[string][]AWGPeer),
+		awgIPs:    make(map[string][]awgPrefixOwner),
+		awgUsers:  make(map[string]map[string]struct{}),
+		awgExact:  make(map[string]map[netip.Addr]awgPrefixOwner),
 	}
 	s.tracker = newSessionTracker(s.resolveAWGUser)
 	s.tracker.isUserAllowed = s.isUserAllowed
@@ -122,18 +131,18 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 }
 
 func (s *Server) isUserAllowed(inboundTag, userKey string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	entry, ok := s.entries[inboundTag]
-	if !ok || entry.isEndpoint || (entry.typ != "vless" && entry.typ != "hysteria2") {
+	if entry.isEndpoint {
+		_, allowed := s.awgUsers[inboundTag][userKey]
+		return allowed
+	}
+	if !ok || (entry.typ != "vless" && entry.typ != "hysteria2") {
 		return true
 	}
-	for _, u := range s.users[inboundTag] {
-		if u.Key == userKey {
-			return true
-		}
-	}
-	return false
+	_, allowed := s.userIndex[inboundTag][userKey]
+	return allowed
 }
 
 func (s *Server) outboundExists(tag string) bool {
@@ -141,19 +150,28 @@ func (s *Server) outboundExists(tag string) bool {
 	return ok
 }
 
-func (s *Server) resolveAWGUser(inboundTag string, source netip.Addr) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	owners := s.awgIPs[inboundTag]
-	bestBits := -1
-	bestUser := ""
+// An empty user key is valid for an unlabelled peer. A missing prefix
+// on a managed endpoint, however, must never authorize queued traffic.
+func (s *Server) resolveAWGUser(tag string, source netip.Addr) (string, string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	owners, managed := s.awgIPs[tag]
+	if !managed {
+		return "", "", true
+	}
+	// Single-address prefixes (/32, /128) have the maximum bit length for their
+	// address family, so no overlapping prefix can be more specific; awgExact
+	// stores the last such entry in owners to match the >= tie-break below.
+	if o, ok := s.awgExact[tag][source]; ok {
+		return o.userKey, o.peer, true
+	}
+	var best awgPrefixOwner
 	for _, o := range owners {
-		if o.prefix.Contains(source) && o.prefix.Bits() > bestBits {
-			bestBits = o.prefix.Bits()
-			bestUser = o.userKey
+		if o.prefix.Contains(source) && o.prefix.Bits() >= best.prefix.Bits() {
+			best = o
 		}
 	}
-	return bestUser
+	return best.userKey, best.peer, best.prefix.IsValid()
 }
 
 // Start starts the server box and any inbounds already registered.
@@ -331,9 +349,9 @@ func (s *Server) UpsertInbound(spec InboundSpec) error {
 	s.entries[tag] = managedEntry{typ: inOpt.Type, isEndpoint: false, port: port}
 	switch v := spec.(type) {
 	case VLESSRealityInbound:
-		s.users[tag] = slices.Clone(v.Users)
+		s.setUsersLocked(tag, cloneUsers(v.Users))
 	case Hysteria2Inbound:
-		s.users[tag] = slices.Clone(v.Users)
+		s.setUsersLocked(tag, cloneUsers(v.Users))
 	default:
 		switch opts := inOpt.Options.(type) {
 		case *option.VLESSInboundOptions:
@@ -341,13 +359,13 @@ func (s *Server) UpsertInbound(spec InboundSpec) error {
 			for _, u := range opts.Users {
 				users = append(users, User{Key: u.Name, UUID: u.UUID, Flow: u.Flow})
 			}
-			s.users[tag] = users
+			s.setUsersLocked(tag, users)
 		case *option.Hysteria2InboundOptions:
 			users := make([]User, 0, len(opts.Users))
 			for _, u := range opts.Users {
 				users = append(users, User{Key: u.Name, Password: u.Password})
 			}
-			s.users[tag] = users
+			s.setUsersLocked(tag, users)
 		}
 	}
 	return nil
@@ -368,6 +386,8 @@ func (s *Server) removeLocked(tag string) error {
 		}
 		delete(s.awgPeer, tag)
 		delete(s.awgIPs, tag)
+		delete(s.awgUsers, tag)
+		delete(s.awgExact, tag)
 	} else {
 		ctrl, ok := s.box.Inbound().(inboundManagerCtrl)
 		if !ok {
@@ -377,6 +397,7 @@ func (s *Server) removeLocked(tag string) error {
 			return fmt.Errorf("meshbox: remove inbound %q: %w", tag, err)
 		}
 		delete(s.users, tag)
+		delete(s.userIndex, tag)
 	}
 	delete(s.entries, tag)
 	s.tracker.authRev.Add(1)
@@ -452,6 +473,93 @@ func (s *Server) RemoveUser(tag string, userKey string) error {
 	return s.replaceUsersLocked(tag, cur)
 }
 
+// AddCredential adds or replaces one credential (matched by Credential.ID)
+// within an existing user slot keyed by key, on a running inbound. The
+// slot's other live credentials, and their sessions, are left undisturbed;
+// only the inbound's auth list is updated and re-published atomically. The
+// slot (tag, key) must already exist — use AddUser to create it first.
+func (s *Server) AddCredential(tag, key string, cred Credential) error {
+	if key == "" {
+		return errors.New("meshbox: user Key is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := slices.Clone(s.users[tag])
+	idx := -1
+	for i := range cur {
+		if cur[i].Key == key {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("meshbox: unknown user %q on inbound %q", key, tag)
+	}
+	u := cur[idx]
+	creds := slices.Clone(u.credentials())
+	replaced := false
+	for i := range creds {
+		if creds[i].ID == cred.ID {
+			creds[i] = cred
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		creds = append(creds, cred)
+	}
+	u.Credentials = creds
+	// Credentials now takes over from the legacy single-credential fields;
+	// clear them so the slot value does not carry stale, unused data.
+	u.UUID, u.Flow, u.Password = "", "", ""
+	cur[idx] = u
+	return s.replaceUsersLocked(tag, cur)
+}
+
+// RemoveCredential removes one credential by ID from an existing user slot,
+// keeping the slot's remaining credential(s) and their sessions live. It
+// refuses to remove a slot's last remaining credential — use RemoveUser to
+// delete the whole slot instead.
+func (s *Server) RemoveCredential(tag, key, credentialID string) error {
+	if key == "" {
+		return errors.New("meshbox: user Key is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := slices.Clone(s.users[tag])
+	idx := -1
+	for i := range cur {
+		if cur[i].Key == key {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("meshbox: unknown user %q on inbound %q", key, tag)
+	}
+	u := cur[idx]
+	creds := u.credentials()
+	if len(creds) <= 1 {
+		return fmt.Errorf("meshbox: user %q has only one credential; use RemoveUser to remove the slot", key)
+	}
+	next := make([]Credential, 0, len(creds)-1)
+	found := false
+	for _, c := range creds {
+		if c.ID == credentialID {
+			found = true
+			continue
+		}
+		next = append(next, c)
+	}
+	if !found {
+		return fmt.Errorf("meshbox: unknown credential %q for user %q", credentialID, key)
+	}
+	u.Credentials = next
+	u.UUID, u.Flow, u.Password = "", "", ""
+	cur[idx] = u
+	return s.replaceUsersLocked(tag, cur)
+}
+
 // ReplaceUsers atomically replaces the full user list on the inbound tag.
 func (s *Server) ReplaceUsers(tag string, users []User) error {
 	seen := make(map[string]struct{}, len(users))
@@ -476,7 +584,7 @@ func (s *Server) Users(tag string) ([]User, error) {
 	if _, ok := s.entries[tag]; !ok {
 		return nil, fmt.Errorf("meshbox: unknown inbound %q", tag)
 	}
-	return slices.Clone(s.users[tag]), nil
+	return cloneUsers(s.users[tag]), nil
 }
 
 func (s *Server) replaceUsersLocked(tag string, users []User) error {
@@ -494,6 +602,7 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 	if !found {
 		return fmt.Errorf("meshbox: inbound %q not registered", tag)
 	}
+	oldUsers := s.users[tag]
 	switch entry.typ {
 	case "vless":
 		updater, ok := in.(vlessUserUpdater)
@@ -501,15 +610,24 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 			return fmt.Errorf("meshbox: inbound %q does not support online user updates", tag)
 		}
 		vlessUsers := make([]option.VLESSUser, 0, len(users))
+		seen := make(map[string]struct{}, len(users))
 		for _, u := range users {
-			if u.UUID == "" {
-				return fmt.Errorf("meshbox: vless user %q requires UUID", u.Key)
+			for _, cred := range u.credentials() {
+				if cred.UUID == "" {
+					return fmt.Errorf("meshbox: vless user %q requires UUID", u.Key)
+				}
+				name := credentialName(u.Key, cred.ID)
+				if _, dup := seen[name]; dup {
+					return fmt.Errorf("meshbox: duplicate user key %q", name)
+				}
+				seen[name] = struct{}{}
+				vlessUsers = append(vlessUsers, option.VLESSUser{Name: name, UUID: cred.UUID, Flow: cred.Flow})
 			}
-			vlessUsers = append(vlessUsers, option.VLESSUser{Name: u.Key, UUID: u.UUID, Flow: u.Flow})
 		}
 		updater.UpdateUsers(vlessUsers)
-		s.users[tag] = users
+		s.setUsersLocked(tag, cloneUsers(users))
 		s.tracker.authRev.Add(1)
+		s.closeRemovedCredentialsLocked(tag, entry.typ, oldUsers, users)
 		return nil
 	case "hysteria2":
 		updater, ok := in.(hysteria2UserUpdater)
@@ -517,18 +635,98 @@ func (s *Server) replaceUsersLocked(tag string, users []User) error {
 			return fmt.Errorf("meshbox: inbound %q does not support online user updates", tag)
 		}
 		hyUsers := make([]option.Hysteria2User, 0, len(users))
+		seen := make(map[string]struct{}, len(users))
 		for _, u := range users {
-			if u.Password == "" {
-				return fmt.Errorf("meshbox: hysteria2 user %q requires Password", u.Key)
+			for _, cred := range u.credentials() {
+				if cred.Password == "" {
+					return fmt.Errorf("meshbox: hysteria2 user %q requires Password", u.Key)
+				}
+				name := credentialName(u.Key, cred.ID)
+				if _, dup := seen[name]; dup {
+					return fmt.Errorf("meshbox: duplicate user key %q", name)
+				}
+				seen[name] = struct{}{}
+				hyUsers = append(hyUsers, option.Hysteria2User{Name: name, Password: cred.Password})
 			}
-			hyUsers = append(hyUsers, option.Hysteria2User{Name: u.Key, Password: u.Password})
 		}
 		updater.UpdateUsers(hyUsers)
-		s.users[tag] = users
+		s.setUsersLocked(tag, cloneUsers(users))
 		s.tracker.authRev.Add(1)
+		s.closeRemovedCredentialsLocked(tag, entry.typ, oldUsers, users)
 		return nil
 	default:
 		return fmt.Errorf("meshbox: inbound %q (%s) does not support user management", tag, entry.typ)
+	}
+}
+
+func (s *Server) setUsersLocked(tag string, users []User) {
+	if s.users == nil {
+		s.users = make(map[string][]User)
+	}
+	s.users[tag] = users
+	if len(users) == 0 {
+		delete(s.userIndex, tag)
+		return
+	}
+	if s.userIndex == nil {
+		s.userIndex = make(map[string]map[string]struct{})
+	}
+	idx := make(map[string]struct{}, len(users))
+	for _, u := range users {
+		for _, cred := range u.credentials() {
+			idx[credentialName(u.Key, cred.ID)] = struct{}{}
+		}
+	}
+	s.userIndex[tag] = idx
+}
+
+func cloneUsers(users []User) []User {
+	out := slices.Clone(users)
+	for i := range out {
+		out[i].Credentials = slices.Clone(out[i].Credentials)
+	}
+	return out
+}
+
+// Compare the effective authentication material even if the caller reuses
+// the same slot and credential ID. Fields for other protocols are ignored.
+func (s *Server) closeRemovedCredentialsLocked(tag, entryType string, oldUsers, newUsers []User) {
+	still := make(map[string]Credential, len(newUsers))
+	for _, u := range newUsers {
+		for _, cred := range u.credentials() {
+			still[credentialName(u.Key, cred.ID)] = cred
+		}
+	}
+	var removed []string
+	for _, u := range oldUsers {
+		for _, cred := range u.credentials() {
+			name := credentialName(u.Key, cred.ID)
+			next, ok := still[name]
+			if !ok || (entryType == "vless" && (next.UUID != cred.UUID || next.Flow != cred.Flow)) ||
+				(entryType == "hysteria2" && next.Password != cred.Password) {
+				removed = append(removed, name)
+			}
+		}
+	}
+	if len(removed) == 0 {
+		return
+	}
+	for _, name := range removed {
+		s.tracker.killUserOnInbound(tag, name)
+	}
+	if entryType != "hysteria2" {
+		return
+	}
+	in, found := s.box.Inbound().Get(tag)
+	if !found {
+		return
+	}
+	h, ok := in.(hysteria2UserUpdater)
+	if !ok {
+		return
+	}
+	for _, name := range removed {
+		h.CloseUserSessions(name)
 	}
 }
 
@@ -627,18 +825,59 @@ func (s *Server) awgManagerLocked(tag string) (wireguardPeerManager, error) {
 }
 
 func (s *Server) setAWGPeersLocked(tag string, peers []AWGPeer) {
-	s.awgPeer[tag] = peers
+	peers = slices.Clone(peers)
+	next := make(map[string]AWGPeer, len(peers))
 	var owners []awgPrefixOwner
-	for _, p := range peers {
-		if p.UserKey == "" {
-			continue
-		}
+	var exact map[netip.Addr]awgPrefixOwner
+	var users map[string]struct{}
+	for i, p := range peers {
+		peers[i].AllowedIPs = slices.Clone(p.AllowedIPs)
+		next[p.PublicKey] = p
 		for _, pfx := range p.AllowedIPs {
-			owners = append(owners, awgPrefixOwner{prefix: pfx.Masked(), userKey: p.UserKey})
+			masked := pfx.Masked()
+			owner := awgPrefixOwner{prefix: masked, userKey: p.UserKey, peer: p.PublicKey}
+			owners = append(owners, owner)
+			if masked.IsSingleIP() {
+				if exact == nil {
+					exact = make(map[netip.Addr]awgPrefixOwner)
+				}
+				exact[masked.Addr()] = owner
+			}
+			if users == nil {
+				users = make(map[string]struct{})
+			}
+			users[p.UserKey] = struct{}{}
 		}
 	}
+	retired := make(map[string]bool)
+	for _, old := range s.awgPeer[tag] {
+		p, ok := next[old.PublicKey]
+		if !ok || p.UserKey != old.UserKey || p.PreSharedKey != old.PreSharedKey || !slices.Equal(p.AllowedIPs, old.AllowedIPs) {
+			retired[old.PublicKey] = true
+		}
+	}
+	s.awgPeer[tag] = peers
 	s.awgIPs[tag] = owners
+	if len(exact) > 0 {
+		if s.awgExact == nil {
+			s.awgExact = make(map[string]map[netip.Addr]awgPrefixOwner)
+		}
+		s.awgExact[tag] = exact
+	} else {
+		delete(s.awgExact, tag)
+	}
+	if len(users) > 0 {
+		if s.awgUsers == nil {
+			s.awgUsers = make(map[string]map[string]struct{})
+		}
+		s.awgUsers[tag] = users
+	} else {
+		delete(s.awgUsers, tag)
+	}
 	s.tracker.authRev.Add(1)
+	if len(retired) > 0 {
+		s.tracker.killPeers(tag, retired)
+	}
 }
 
 func toOptionWGPeer(p AWGPeer) (option.WireGuardPeer, error) {
@@ -942,6 +1181,78 @@ func (s *Server) ApplyRouting(u RoutingUpdate) error {
 		pending = next
 	}
 	return nil
+}
+
+// SetOutboundDraining marks tag as draining (true) or lifts a previous mark
+// (false), without affecting the outbound's lifecycle or its rules. While
+// draining, new connections and sessions are never routed to tag: the router
+// still resolves the tag (so a rule may keep naming it during the handoff),
+// but every attempt is refused at session-admission time, same as a retiring
+// outbound mid-ApplyRouting. Sessions already attributed to tag keep running
+// until they finish on their own or CloseOutboundSessions closes them.
+//
+// This is the client-side half of the seat-handoff protocol from meshbox#3:
+// mark draining, wait for WaitOutboundDrained (or CloseOutboundSessions once
+// the bounded wait runs out), then ApplyRouting with tag in Remove.
+func (s *Server) SetOutboundDraining(tag string, draining bool) error {
+	if tag == "" {
+		return errors.New("meshbox: outbound tag is required")
+	}
+	s.mu.Lock()
+	closed := s.closed
+	_, exists := s.box.Outbound().Outbound(tag)
+	s.mu.Unlock()
+	if closed {
+		return errors.New("meshbox: server is closed")
+	}
+	if !exists {
+		return fmt.Errorf("meshbox: unknown outbound %q", tag)
+	}
+	s.tracker.setDraining(tag, draining)
+	return nil
+}
+
+// OutboundSessionCount returns the number of sessions currently attributed to
+// tag: both fully established connections and in-flight dials, since a
+// session is tracked from the moment the router selects its outbound (before
+// the outbound dials out). It is the non-blocking counterpart of
+// WaitOutboundDrained; zero means drain is confirmed right now.
+func (s *Server) OutboundSessionCount(tag string) int {
+	return s.tracker.countOutbound(tag)
+}
+
+// CloseOutboundSessions force-closes every session currently attributed to
+// tag and returns how many were closed, regardless of any draining mark. Use
+// it to satisfy the "existing ones ... closed on request" clause of meshbox#3
+// once a bounded WaitOutboundDrained has run out.
+func (s *Server) CloseOutboundSessions(tag string) int {
+	if tag == "" {
+		return 0
+	}
+	return s.tracker.killOutbounds(map[string]struct{}{tag: {}})
+}
+
+// WaitOutboundDrained blocks until tag has zero live sessions and no pending
+// dials (see OutboundSessionCount), or until ctx is done, whichever comes
+// first. When timeout > 0 it additionally bounds the wait on top of ctx. It
+// returns (true, nil) once drained, (false, nil) if the bound was hit first,
+// and a non-nil error if tag is not a currently known outbound.
+func (s *Server) WaitOutboundDrained(ctx context.Context, tag string, timeout time.Duration) (bool, error) {
+	if tag == "" {
+		return false, errors.New("meshbox: outbound tag is required")
+	}
+	s.mu.Lock()
+	_, exists := s.box.Outbound().Outbound(tag)
+	s.mu.Unlock()
+	if !exists {
+		return false, fmt.Errorf("meshbox: unknown outbound %q", tag)
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return s.tracker.waitOutboundDrained(ctx, tag), nil
 }
 
 func checkRemovedOutboundsReferenced(router any, rules []option.Rule, removed map[string]struct{}) error {

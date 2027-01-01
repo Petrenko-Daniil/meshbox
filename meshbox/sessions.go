@@ -17,16 +17,18 @@ import (
 // SessionInfo describes one currently active routed session for a user key.
 // Client IP addresses are never stored.
 type SessionInfo struct {
-	ID          uint64
-	UserKey     string
-	Inbound     string
-	InboundType string
-	Network     string
-	OpenedAt    time.Time
+	ID           uint64
+	UserKey      string
+	Inbound      string
+	InboundType  string
+	Network      string
+	RemoteFamily string
+	OpenedAt     time.Time
 }
 
 type activeSession struct {
 	info     SessionInfo
+	peer     string // AWG public key, internal only
 	outbound string // tag of the outbound the connection was routed to
 	close    func()
 }
@@ -34,33 +36,33 @@ type activeSession struct {
 type sessionTracker struct {
 	nextID         atomic.Uint64
 	authRev        atomic.Uint64
-	resolve        func(inbound string, source netip.Addr) string
+	resolve        func(inbound string, source netip.Addr) (string, string, bool)
 	isUserAllowed  func(inbound, userKey string) bool
 	outboundExists func(tag string) bool
 
 	mu       sync.Mutex
+	cond     *sync.Cond
 	sessions map[uint64]*activeSession
 	byUser   map[string]map[uint64]*activeSession
 	retiring map[string]int
+	// draining holds outbound tags explicitly marked by the caller (via
+	// Server.SetOutboundDraining) as not accepting new connections. Unlike
+	// retiring (reference-counted, used internally by ApplyRouting's atomic
+	// remove step), draining is a long-lived, idempotent marker the caller
+	// controls directly as part of a live-reconfiguration handoff.
+	draining map[string]bool
 }
 
-func newSessionTracker(resolve func(inbound string, source netip.Addr) string) *sessionTracker {
-	return &sessionTracker{
+func newSessionTracker(resolve func(inbound string, source netip.Addr) (string, string, bool)) *sessionTracker {
+	t := &sessionTracker{
 		resolve:  resolve,
 		sessions: make(map[uint64]*activeSession),
 		byUser:   make(map[string]map[uint64]*activeSession),
 		retiring: make(map[string]int),
+		draining: make(map[string]bool),
 	}
-}
-
-func (t *sessionTracker) userFor(metadata adapter.InboundContext) string {
-	if metadata.User != "" {
-		return metadata.User
-	}
-	if t.resolve != nil && metadata.Source.Addr.IsValid() {
-		return t.resolve(metadata.Inbound, metadata.Source.Addr)
-	}
-	return ""
+	t.cond = sync.NewCond(&t.mu)
+	return t
 }
 
 func (t *sessionTracker) beginRetire(tags map[string]struct{}) {
@@ -89,17 +91,26 @@ func (t *sessionTracker) addIfAllowed(id uint64, userKey string, metadata adapte
 	s := &activeSession{
 		outbound: outbound,
 		info: SessionInfo{
-			ID:          id,
-			UserKey:     userKey,
-			Inbound:     metadata.Inbound,
-			InboundType: metadata.InboundType,
-			Network:     network,
-			OpenedAt:    time.Now(),
+			ID:           id,
+			UserKey:      userKey,
+			Inbound:      metadata.Inbound,
+			InboundType:  metadata.InboundType,
+			Network:      network,
+			RemoteFamily: remoteFamily(metadata.Source.Addr),
+			OpenedAt:     time.Now(),
 		},
 		close: closeFn,
 	}
 	for {
 		rev := t.authRev.Load()
+		if t.resolve != nil && metadata.User == "" {
+			var allowed bool
+			userKey, s.peer, allowed = t.resolve(metadata.Inbound, metadata.Source.Addr)
+			if !allowed {
+				return false
+			}
+			s.info.UserKey = userKey
+		}
 		if outbound != "" && t.outboundExists != nil && !t.outboundExists(outbound) {
 			return false
 		}
@@ -111,7 +122,7 @@ func (t *sessionTracker) addIfAllowed(id uint64, userKey string, metadata adapte
 			t.mu.Unlock()
 			continue
 		}
-		if outbound != "" && t.retiring[outbound] > 0 {
+		if outbound != "" && (t.retiring[outbound] > 0 || t.draining[outbound]) {
 			t.mu.Unlock()
 			return false
 		}
@@ -126,6 +137,20 @@ func (t *sessionTracker) addIfAllowed(id uint64, userKey string, metadata adapte
 		}
 		t.mu.Unlock()
 		return true
+	}
+}
+
+// remoteFamily reports addr's family only (never the address itself),
+// matching meshbox#2 item 6: callers get IPv4/IPv6 attribution without any
+// path leaking or storing the raw client IP.
+func remoteFamily(addr netip.Addr) string {
+	switch {
+	case addr.Is4() || addr.Is4In6():
+		return "ipv4"
+	case addr.Is6():
+		return "ipv6"
+	default:
+		return ""
 	}
 }
 
@@ -145,6 +170,7 @@ func (t *sessionTracker) remove(id uint64) {
 	t.mu.Lock()
 	if s, ok := t.sessions[id]; ok {
 		t.removeLocked(id, s)
+		t.cond.Broadcast()
 	}
 	t.mu.Unlock()
 }
@@ -178,6 +204,7 @@ func (t *sessionTracker) killOutbounds(tags map[string]struct{}) int {
 		toKill = append(toKill, s)
 		t.removeLocked(id, s)
 	}
+	t.cond.Broadcast()
 	t.mu.Unlock()
 	for _, s := range toKill {
 		s.close()
@@ -186,18 +213,24 @@ func (t *sessionTracker) killOutbounds(tags map[string]struct{}) int {
 }
 
 func (t *sessionTracker) killInbound(tag string) int {
+	return t.killPeers(tag, nil)
+}
+
+// A nil peer filter selects the entire inbound.
+func (t *sessionTracker) killPeers(tag string, peers map[string]bool) int {
 	if tag == "" {
 		return 0
 	}
 	t.mu.Lock()
 	var toKill []*activeSession
 	for id, s := range t.sessions {
-		if s.info.Inbound != tag {
+		if s.info.Inbound != tag || (peers != nil && !peers[s.peer]) {
 			continue
 		}
 		toKill = append(toKill, s)
 		t.removeLocked(id, s)
 	}
+	t.cond.Broadcast()
 	t.mu.Unlock()
 	for _, s := range toKill {
 		s.close()
@@ -213,6 +246,7 @@ func (t *sessionTracker) killAll() int {
 	}
 	clear(t.sessions)
 	clear(t.byUser)
+	t.cond.Broadcast()
 	t.mu.Unlock()
 	for _, s := range toKill {
 		s.close()
@@ -228,17 +262,19 @@ func outboundTag(outbound adapter.Outbound) string {
 }
 
 func (t *sessionTracker) killUser(userKey string) int {
+	return t.killUserOnInbound("", userKey)
+}
+
+func (t *sessionTracker) killUserOnInbound(tag, userKey string) int {
 	t.mu.Lock()
-	u := t.byUser[userKey]
 	var toKill []*activeSession
-	if len(u) > 0 {
-		toKill = make([]*activeSession, 0, len(u))
-		for id, s := range u {
+	for id, s := range t.byUser[userKey] {
+		if tag == "" || tag == s.info.Inbound {
 			toKill = append(toKill, s)
-			delete(t.sessions, id)
+			t.removeLocked(id, s)
 		}
-		delete(t.byUser, userKey)
 	}
+	t.cond.Broadcast()
 	t.mu.Unlock()
 	for _, s := range toKill {
 		s.close()
@@ -246,10 +282,81 @@ func (t *sessionTracker) killUser(userKey string) int {
 	return len(toKill)
 }
 
+// setDraining marks (or unmarks) tag as an explicit, caller-controlled drain
+// target: while draining, addIfAllowed refuses every new session routed to
+// tag, but sessions already tracked for it are left untouched. Multiple calls
+// with draining=true are idempotent (unlike beginRetire's refcount), so a
+// single matching setDraining(tag, false) always lifts it.
+func (t *sessionTracker) setDraining(tag string, draining bool) {
+	t.mu.Lock()
+	if draining {
+		t.draining[tag] = true
+	} else {
+		delete(t.draining, tag)
+	}
+	t.authRev.Add(1)
+	t.mu.Unlock()
+}
+
+// countOutbound returns the number of sessions currently attributed to tag.
+// A session is tracked from the moment the router selects its outbound (the
+// ConnectionTracker hook runs before the outbound dials), so this count
+// covers both in-flight dials and fully established connections.
+func (t *sessionTracker) countOutbound(tag string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.countOutboundLocked(tag)
+}
+
+func (t *sessionTracker) countOutboundLocked(tag string) int {
+	n := 0
+	for _, s := range t.sessions {
+		if s.outbound == tag {
+			n++
+		}
+	}
+	return n
+}
+
+// waitOutboundDrained blocks until tag has zero tracked sessions (see
+// countOutbound) or ctx is done, whichever comes first. It returns true once
+// drained, false if ctx ended the wait first.
+func (t *sessionTracker) waitOutboundDrained(ctx context.Context, tag string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	done := ctx.Done()
+	if done == nil {
+		for t.countOutboundLocked(tag) > 0 {
+			t.cond.Wait()
+		}
+		return true
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-done:
+			t.mu.Lock()
+			t.cond.Broadcast()
+			t.mu.Unlock()
+		case <-stop:
+		}
+	}()
+	for {
+		if t.countOutboundLocked(tag) == 0 {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		t.cond.Wait()
+	}
+}
+
 func (t *sessionTracker) RoutedConnection(_ context.Context, conn net.Conn, metadata adapter.InboundContext, _ adapter.Rule, outbound adapter.Outbound) net.Conn {
-	userKey := t.userFor(metadata)
+	userKey := metadata.User
 	outTag := outboundTag(outbound)
-	if userKey == "" && outTag == "" {
+	if userKey == "" && outTag == "" && t.resolve == nil {
 		return conn
 	}
 	id := t.nextID.Add(1)
@@ -260,6 +367,7 @@ func (t *sessionTracker) RoutedConnection(_ context.Context, conn net.Conn, meta
 		},
 	}
 	if !t.addIfAllowed(id, userKey, metadata, N.NetworkTCP, outTag, func() { _ = tc.Close() }) {
+		tc.denied = true
 		_ = tc.Close()
 		return tc
 	}
@@ -267,9 +375,9 @@ func (t *sessionTracker) RoutedConnection(_ context.Context, conn net.Conn, meta
 }
 
 func (t *sessionTracker) RoutedPacketConnection(_ context.Context, conn N.PacketConn, metadata adapter.InboundContext, _ adapter.Rule, outbound adapter.Outbound) N.PacketConn {
-	userKey := t.userFor(metadata)
+	userKey := metadata.User
 	outTag := outboundTag(outbound)
-	if userKey == "" && outTag == "" {
+	if userKey == "" && outTag == "" && t.resolve == nil {
 		return conn
 	}
 	id := t.nextID.Add(1)
@@ -280,6 +388,7 @@ func (t *sessionTracker) RoutedPacketConnection(_ context.Context, conn N.Packet
 		},
 	}
 	if !t.addIfAllowed(id, userKey, metadata, N.NetworkUDP, outTag, func() { _ = tc.Close() }) {
+		tc.denied = true
 		_ = tc.Close()
 		return tc
 	}
@@ -287,9 +396,9 @@ func (t *sessionTracker) RoutedPacketConnection(_ context.Context, conn N.Packet
 }
 
 func (t *sessionTracker) RoutedFlow(_ context.Context, metadata adapter.InboundContext, _ adapter.Rule, outbound adapter.Outbound) tun.FlowTracker {
-	userKey := t.userFor(metadata)
+	userKey := metadata.User
 	outTag := outboundTag(outbound)
-	if userKey == "" && outTag == "" {
+	if userKey == "" && outTag == "" && t.resolve == nil {
 		return nil
 	}
 	return &trackedFlow{tracker: t, userKey: userKey, outbound: outTag, metadata: metadata}
@@ -297,20 +406,70 @@ func (t *sessionTracker) RoutedFlow(_ context.Context, metadata adapter.InboundC
 
 var _ adapter.ConnectionTracker = (*sessionTracker)(nil)
 
+func (c *trackedServerConn) AdmissionDenied() bool { return c.denied }
+
 type trackedServerConn struct {
+	denied bool
 	net.Conn
 	closeOnce sync.Once
 	onClose   func()
+
+	watchMu  sync.Mutex
+	closed   bool
+	watchGen uint64
+	onClosed func()
+}
+
+// WatchClose registers fn to run when this tracked connection is closed (such as
+// by KillSessions or RemoveUser), enabling half-closed relays to tear down
+// the opposite direction immediately.
+func (c *trackedServerConn) WatchClose(fn func()) func() bool {
+	c.watchMu.Lock()
+	if c.closed {
+		c.watchMu.Unlock()
+		fn()
+		return func() bool { return false }
+	}
+	c.watchGen++
+	gen := c.watchGen
+	c.onClosed = fn
+	c.watchMu.Unlock()
+	return func() bool {
+		c.watchMu.Lock()
+		had := c.onClosed != nil && c.watchGen == gen
+		if had {
+			c.onClosed = nil
+		}
+		c.watchMu.Unlock()
+		return had
+	}
 }
 
 func (c *trackedServerConn) Close() error {
-	c.closeOnce.Do(c.onClose)
-	return common.Close(c.Conn)
+	var fn func()
+	c.closeOnce.Do(func() {
+		c.watchMu.Lock()
+		c.closed = true
+		fn = c.onClosed
+		c.onClosed = nil
+		c.watchMu.Unlock()
+		c.onClose()
+	})
+	err := common.Close(c.Conn)
+	if fn != nil {
+		fn()
+	}
+	return err
 }
 
-func (c *trackedServerConn) Upstream() any { return c.Conn }
+func (c *trackedServerConn) ReaderReplaceable() bool { return true }
+func (c *trackedServerConn) WriterReplaceable() bool { return true }
+func (c *trackedServerConn) Upstream() any           { return c.Conn }
+
+func (c *trackedServerPacketConn) AdmissionDenied() bool { return c.denied }
 
 type trackedServerPacketConn struct {
+	denied bool
 	N.PacketConn
 	closeOnce sync.Once
 	onClose   func()

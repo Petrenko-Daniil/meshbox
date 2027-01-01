@@ -7,9 +7,6 @@ package meshbox_test
 //
 // Xray is taken from $MESHVPN_XRAY or from the cache that tools/fetch-xray.sh
 // fills (pinned version and checksum); tests skip cleanly when absent.
-//
-// With -race add -gcflags=all=-d=checkptr=0 (handled by `make test-xray`):
-// sing-vmess's Vision code uses unsafe pointer arithmetic that checkptr rejects.
 
 import (
 	"bytes"
@@ -59,6 +56,7 @@ type xrayInbound struct {
 	port      uint16
 	flow      string
 	xhttpPath string
+	xhttpMode string
 }
 
 type xrayProc struct {
@@ -165,8 +163,12 @@ func startXrayServer(t *testing.T, bin, uuid, sni string, camo *realityCamouflag
 			},
 		}
 		if in.xhttpPath != "" {
+			xhttpMode := in.xhttpMode
+			if xhttpMode == "" {
+				xhttpMode = "auto"
+			}
 			stream["network"] = "xhttp"
-			stream["xhttpSettings"] = map[string]any{"path": in.xhttpPath, "mode": "auto"}
+			stream["xhttpSettings"] = map[string]any{"path": in.xhttpPath, "mode": xhttpMode}
 		}
 		inbounds = append(inbounds, map[string]any{
 			"listen":         "127.0.0.1",
@@ -459,6 +461,75 @@ func TestXrayVLESSReality(t *testing.T) {
 					t.Logf("Xray client session killed in %v", took)
 				})
 			})
+		}
+	})
+}
+
+func TestXrayVLESSRealityMultipleServerNames(t *testing.T) {
+	bin := xrayBinary(t)
+	const (
+		sni1   = "alpha.reality.test"
+		sni2   = "beta.reality.test"
+		sniBad = "gamma.reality.test"
+		uuid   = "9f0e5c0a-3c1a-4e57-9b1e-2f3d4c5b6a70"
+	)
+
+	hsHost, hsPort := startRealityCamouflage(t, sni1, sni2, sniBad)
+	priv, pub := generateRealityKeys(t)
+	echo := startEchoTCP(t)
+
+	srv, err := meshbox.NewServer(meshbox.ServerConfig{LogLevel: "warn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	if err := srv.UpsertInbound(meshbox.VLESSRealityInbound{
+		Tag:        "vless-xray-multi-sni",
+		ListenAddr: "127.0.0.1",
+		Users:      []meshbox.User{{Key: "uid_1:d1", UUID: uuid}},
+		Reality: meshbox.RealityConfig{
+			ServerNames:         []string{sni1, sni2},
+			HandshakeServer:     hsHost,
+			HandshakeServerPort: hsPort,
+			PrivateKey:          priv,
+			ShortIDs:            []string{""},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	port, err := srv.InboundPort("vless-xray-multi-sni")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitTCPPort(t, port, "")
+
+	for _, sni := range []string{sni1, sni2} {
+		t.Run("accept_"+sni, func(t *testing.T) {
+			x := startXrayClient(t, bin, xrayVLESSRealityOutbound(port, uuid, "", sni, pub, "", ""))
+			c, err := socks5Dial(x.socks, echo)
+			if err != nil {
+				t.Fatalf("xray dial with accepted SNI %q: %v", sni, err)
+			}
+			defer func() { _ = c.Close() }()
+			if err := echoRoundTrip(c); err != nil {
+				t.Fatalf("xray echo with accepted SNI %q: %v", sni, err)
+			}
+		})
+	}
+
+	t.Run("reject_"+sniBad, func(t *testing.T) {
+		x := startXrayClient(t, bin, xrayVLESSRealityOutbound(port, uuid, "", sniBad, pub, "", ""))
+		c, err := socks5Dial(x.socks, echo)
+		if err == nil {
+			err = echoRoundTrip(c)
+			_ = c.Close()
+		}
+		if err == nil {
+			t.Fatalf("expected xray handshake with unlisted SNI %q to be rejected", sniBad)
 		}
 	})
 }

@@ -1,0 +1,15 @@
+diff --git a/transport/v2rayhttpupgrade/server.go b/transport/v2rayhttpupgrade/server.go
+index 2b58bc2..065b972 100644
+--- a/transport/v2rayhttpupgrade/server.go
++++ b/transport/v2rayhttpupgrade/server.go
+@@ -91,10 +91,6 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+ 		s.invalidRequest(writer, request, http.StatusNotFound, E.New("not a websocket request"))
+ 		return
+ 	}
+-	if request.Header.Get("Sec-WebSocket-Key") != "" {
+-		s.invalidRequest(writer, request, http.StatusNotFound, E.New("real websocket request received"))
+-		return
+-	}
+ 	writer.Header().Set("Connection", "upgrade")
+ 	writer.Header().Set("Upgrade", "websocket")
+ 	writer.WriteHeader(http.StatusSwitchingProtocols)

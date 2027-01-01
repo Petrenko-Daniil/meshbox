@@ -1,0 +1,1485 @@
+diff --git a/transport/v2rayxhttp/server.go b/transport/v2rayxhttp/server.go
+--- a/transport/v2rayxhttp/server.go	2026-12-26 00:38:07.556222978 +0300
++++ b/transport/v2rayxhttp/server.go	2026-12-26 00:38:56.635765580 +0300
+@@ -62,16 +62,32 @@
+ 	defaultServerMaxBufferedBytes = 4 << 20
+ 	defaultServerSessionTimeout   = 30 * time.Second
+ 	defaultServerMaxBufferedPosts = 30
++	// defaultPreHandshakeTimeout bounds unauthenticated pre-VLESS-handshake
++	// sessions while keeping enough margin for legitimate slow-start clients.
++	defaultPreHandshakeTimeout = 10 * time.Second
+ 	// maxSessionIDLength bounds the session key a client may make the server
+ 	// store; Xray's ids are 36-character UUIDs.
+ 	maxSessionIDLength = 128
++	// initialStreamReadSize is the small initial buffer used before the first
++	// stream body data arrives so idle pre-handshake streams do not pin 32 KiB.
++	initialStreamReadSize = 512
+ 	// streamUpReadSize is the chunk the stream-up pump reads from the body.
+ 	streamUpReadSize = 32 << 10
+ 	// paddingTolerance is Xray's validationTolerance for tokenish padding.
+ 	paddingTolerance = 2
++)
++
++var (
++	// defaultServerIdleTimeout bounds idle HTTP/1.1 and HTTP/2 connections with
++	// zero active streams (matching Xray's 300s idle connection timeout) without
++	// cutting long-lived active streams.
++	defaultServerIdleTimeout = 300 * time.Second
+ 	// writeFinishGrace is how long a finished download waits for an
+ 	// in-flight Write before forcing it out with a write deadline.
+ 	writeFinishGrace = 2 * time.Second
++	// streamUpWriteTimeout bounds stream-up keepalive writes/flushes so a
++	// non-reading client cannot wedge the keepalive goroutine.
++	streamUpWriteTimeout = C.TCPTimeout
+ )
+ 
+ var (
+@@ -90,22 +106,24 @@
+ 	handler    adapter.V2RayServerTransportHandler
+ 	httpServer *http.Server
+ 
+-	host               string
+-	path               string
+-	mode               string
+-	meta               metaConfig
+-	paddingRange       intRange
+-	noSSEHeader        bool
+-	maxEachPost        int
+-	maxBufferedPosts   int
+-	streamUpServerSecs intRange
+-	maxSessions        int
+-	maxBufferedBytes   int
+-	sessionTimeout     time.Duration
++	host                string
++	path                string
++	mode                string
++	meta                metaConfig
++	paddingRange        intRange
++	noSSEHeader         bool
++	maxEachPost         int
++	maxBufferedPosts    int
++	streamUpServerSecs  intRange
++	maxSessions         int
++	maxBufferedBytes    int
++	sessionTimeout      time.Duration
++	preHandshakeTimeout time.Duration
+ 
+ 	access            sync.Mutex
+ 	sessions          map[string]*serverSession
+ 	streamOneSessions map[*serverSession]struct{}
++	preHandshakeCount int
+ 	closed            bool
+ 	done              chan struct{}
+ 	janitorOnce       sync.Once
+@@ -199,6 +217,7 @@
+ 	if s.sessionTimeout <= 0 {
+ 		s.sessionTimeout = defaultServerSessionTimeout
+ 	}
++	s.preHandshakeTimeout = min(s.sessionTimeout, defaultPreHandshakeTimeout)
+ 	maxHeaderBytes := options.ServerMaxHeaderBytes
+ 	if maxHeaderBytes <= 0 {
+ 		maxHeaderBytes = http.DefaultMaxHeaderBytes
+@@ -209,6 +228,7 @@
+ 	s.httpServer = &http.Server{
+ 		Handler:           s,
+ 		ReadHeaderTimeout: C.TCPTimeout,
++		IdleTimeout:       defaultServerIdleTimeout,
+ 		MaxHeaderBytes:    maxHeaderBytes,
+ 		Protocols:         protocols,
+ 		ErrorLog:          stdlog.New(debugWriter{logger}, "", 0),
+@@ -287,6 +307,13 @@
+ 	return len(s.sessions) + len(s.streamOneSessions)
+ }
+ 
++func (s *Server) maxPreHandshakeSessions() int {
++	if s.maxSessions <= 4 {
++		return s.maxSessions
++	}
++	return max(4, s.maxSessions/4)
++}
++
+ func (s *Server) upsertSession(id string) (*serverSession, error) {
+ 	s.access.Lock()
+ 	defer s.access.Unlock()
+@@ -296,10 +323,12 @@
+ 	if session, loaded := s.sessions[id]; loaded {
+ 		return session, nil
+ 	}
+-	if len(s.sessions)+len(s.streamOneSessions) >= s.maxSessions {
++	if len(s.sessions)+len(s.streamOneSessions) >= s.maxSessions || s.preHandshakeCount >= s.maxPreHandshakeSessions() {
+ 		return nil, errTooManySessions
+ 	}
+ 	session := newServerSession(s, id)
++	session.preHandshakeTracked = true
++	s.preHandshakeCount++
+ 	s.sessions[id] = session
+ 	return session, nil
+ }
+@@ -310,31 +339,49 @@
+ 	if s.closed {
+ 		return nil, errServerClosed
+ 	}
+-	if len(s.sessions)+len(s.streamOneSessions) >= s.maxSessions {
++	if len(s.sessions)+len(s.streamOneSessions) >= s.maxSessions || s.preHandshakeCount >= s.maxPreHandshakeSessions() {
+ 		return nil, errTooManySessions
+ 	}
+ 	session := newServerSession(s, "")
+ 	session.streamOne = true
+ 	session.downloading = true
+ 	session.streaming = true
++	session.preHandshakeTracked = true
++	s.preHandshakeCount++
+ 	s.streamOneSessions[session] = struct{}{}
+ 	return session, nil
+ }
+ 
++func (s *Server) finishPreHandshake(session *serverSession) {
++	s.access.Lock()
++	if session.preHandshakeTracked {
++		session.preHandshakeTracked = false
++		s.preHandshakeCount--
++	}
++	s.access.Unlock()
++}
++
+ func (s *Server) removeSession(session *serverSession) {
+ 	s.access.Lock()
++	var removed bool
+ 	if session.streamOne {
++		_, removed = s.streamOneSessions[session]
+ 		delete(s.streamOneSessions, session)
+ 	} else if s.sessions[session.id] == session {
+ 		delete(s.sessions, session.id)
++		removed = true
++	}
++	if removed && session.preHandshakeTracked {
++		session.preHandshakeTracked = false
++		s.preHandshakeCount--
+ 	}
+ 	s.access.Unlock()
+ }
+ 
+-// janitor drops sessions whose download never arrived and packet-up sessions
+-// stuck on a missing sequence number, each after sessionTimeout.
++// janitor drops pre-handshake sessions after preHandshakeTimeout, and
++// download-less or stalled sessions after sessionTimeout.
+ func (s *Server) janitor() {
+-	interval := s.sessionTimeout / 4
++	interval := min(s.sessionTimeout, s.preHandshakeTimeout) / 4
+ 	if interval < 10*time.Millisecond {
+ 		interval = 10 * time.Millisecond
+ 	}
+@@ -354,12 +401,12 @@
+ 	var victims []*serverSession
+ 	s.access.Lock()
+ 	for _, session := range s.sessions {
+-		if session.expired(now, s.sessionTimeout) {
++		if session.expired(now, s.sessionTimeout, s.preHandshakeTimeout) {
+ 			victims = append(victims, session)
+ 		}
+ 	}
+ 	for session := range s.streamOneSessions {
+-		if session.expired(now, s.sessionTimeout) {
++		if session.expired(now, s.sessionTimeout, s.preHandshakeTimeout) {
+ 			victims = append(victims, session)
+ 		}
+ 	}
+@@ -400,10 +447,8 @@
+ 		return
+ 	}
+ 	if sessionID == "" {
+-		if seqStr != "" || request.Method == http.MethodGet {
+-			s.reject(writer, request, http.StatusBadRequest, "missing session id")
+-			return
+-		}
++		// Mirror Xray v26.11.9: any request with empty sessionID (including GET
++		// or paths like <base>// and <base>//0) routes to stream-one.
+ 		s.serveStreamOne(writer, request)
+ 		return
+ 	}
+@@ -425,13 +470,17 @@
+ 	}
+ }
+ 
+-func (s *Server) startDownlinkResponse(writer http.ResponseWriter) (http.Flusher, bool) {
++func (s *Server) setDownlinkHeaders(writer http.ResponseWriter) {
+ 	// Tell nginx-like proxies and caches to stream, not buffer, the body.
+ 	writer.Header().Set("X-Accel-Buffering", "no")
+ 	writer.Header().Set("Cache-Control", "no-store")
+ 	if !s.noSSEHeader {
+ 		writer.Header().Set("Content-Type", "text/event-stream")
+ 	}
++}
++
++func (s *Server) startDownlinkResponse(writer http.ResponseWriter) (http.Flusher, bool) {
++	s.setDownlinkHeaders(writer)
+ 	writer.WriteHeader(http.StatusOK)
+ 	flusher, ok := writer.(http.Flusher)
+ 	if !ok {
+@@ -494,7 +543,10 @@
+ 
+ 	// HTTP/1.1 would otherwise stop the body once the response starts.
+ 	_ = http.NewResponseController(writer).EnableFullDuplex()
+-	flusher, ok := s.startDownlinkResponse(writer)
++	// Mirror Xray v26.11.9: do not flush HTTP 200 before the first downstream
++	// write (or completion), so active probes cannot distinguish stream-one.
++	s.setDownlinkHeaders(writer)
++	flusher, ok := writer.(http.Flusher)
+ 	if !ok {
+ 		return
+ 	}
+@@ -528,19 +580,30 @@
+ 	}
+ 	// HTTP/1.1 would otherwise stop the body once the response starts.
+ 	_ = http.NewResponseController(writer).EnableFullDuplex()
++	// Mirror Xray v26.11.9: prepare headers without flushing 200 before data.
+ 	writer.Header().Set("X-Accel-Buffering", "no")
+ 	writer.Header().Set("Cache-Control", "no-store")
+-	writer.WriteHeader(http.StatusOK)
+-	guard := &responseGuard{writer: writer}
+-	guard.flush()
+-	defer guard.close()
++	guard := newResponseGuard(writer)
+ 	// Keepalive padding on the open upload response, as Xray does for clients
+ 	// that sent legacy (Referer) or obfs padding.
++	var (
++		stop          chan struct{}
++		keepaliveDone chan struct{}
++	)
+ 	if (request.Header.Get("Referer") != "" || obfsPaddingAccepted) && s.streamUpServerSecs.max > 0 {
+-		stop := make(chan struct{})
+-		defer close(stop)
+-		go s.streamUpKeepalive(guard, stop)
+-	}
++		stop = make(chan struct{})
++		keepaliveDone = make(chan struct{})
++		go s.streamUpKeepalive(session, guard, stop, keepaliveDone)
++	}
++	defer func() {
++		if stop != nil {
++			close(stop)
++		}
++		guard.close()
++		if keepaliveDone != nil {
++			<-keepaliveDone
++		}
++	}()
+ 	ctx := request.Context()
+ 	pumpDone := make(chan struct{})
+ 	go func() {
+@@ -559,7 +622,7 @@
+ }
+ 
+ func (s *Server) pumpStreamBody(ctx context.Context, session *serverSession, body io.ReadCloser) {
+-	scratch := make([]byte, streamUpReadSize)
++	scratch := make([]byte, initialStreamReadSize)
+ 	for {
+ 		n, readErr := body.Read(scratch)
+ 		if n > 0 {
+@@ -568,6 +631,9 @@
+ 			if err := session.pushStream(ctx, chunk); err != nil {
+ 				return
+ 			}
++			if len(scratch) < streamUpReadSize && (n == len(scratch) || session.isHandshakeDone()) {
++				scratch = make([]byte, streamUpReadSize)
++			}
+ 		}
+ 		if readErr == io.EOF {
+ 			session.closeUpload()
+@@ -581,11 +647,9 @@
+ 	}
+ }
+ 
+-func (s *Server) streamUpKeepalive(guard *responseGuard, stop chan struct{}) {
++func (s *Server) streamUpKeepalive(session *serverSession, guard *responseGuard, stop, done chan struct{}) {
++	defer close(done)
+ 	for {
+-		if !guard.write([]byte(strings.Repeat("X", s.paddingRange.rand()))) {
+-			return
+-		}
+ 		timer := time.NewTimer(time.Duration(s.streamUpServerSecs.rand()) * time.Second)
+ 		select {
+ 		case <-stop:
+@@ -593,6 +657,12 @@
+ 			return
+ 		case <-timer.C:
+ 		}
++		if !session.isHandshakeDone() {
++			continue
++		}
++		if !guard.write([]byte(strings.Repeat("X", s.paddingRange.rand()))) {
++			return
++		}
+ 	}
+ }
+ 
+@@ -820,12 +890,35 @@
+ 	return strings.EqualFold(requestHost, configured)
+ }
+ 
+-// responseGuard serializes writes to a ResponseWriter and refuses them once
+-// the handler is done with it.
++// responseGuard serializes writes to a ResponseWriter with bounded write
++// deadlines and prevents ResponseController calls once ServeHTTP finishes.
+ type responseGuard struct {
+-	access sync.Mutex
+-	writer http.ResponseWriter
+-	closed bool
++	writer           http.ResponseWriter
++	flusher          http.Flusher
++	controller       *http.ResponseController
++	access           sync.Mutex
++	closed           bool
++	controllerAccess sync.Mutex
++	finished         bool
++}
++
++func newResponseGuard(writer http.ResponseWriter) *responseGuard {
++	flusher, _ := writer.(http.Flusher)
++	return &responseGuard{
++		writer:     writer,
++		flusher:    flusher,
++		controller: http.NewResponseController(writer),
++	}
++}
++
++func (g *responseGuard) setWriteDeadline(t time.Time) bool {
++	g.controllerAccess.Lock()
++	defer g.controllerAccess.Unlock()
++	if g.finished {
++		return false
++	}
++	_ = g.controller.SetWriteDeadline(t)
++	return true
+ }
+ 
+ func (g *responseGuard) write(p []byte) bool {
+@@ -834,25 +927,33 @@
+ 	if g.closed {
+ 		return false
+ 	}
++	if !g.setWriteDeadline(time.Now().Add(streamUpWriteTimeout)) {
++		return false
++	}
+ 	if _, err := g.writer.Write(p); err != nil {
+ 		return false
+ 	}
+-	if flusher, ok := g.writer.(http.Flusher); ok {
+-		flusher.Flush()
++	if g.flusher != nil {
++		g.flusher.Flush()
+ 	}
++	_ = g.setWriteDeadline(time.Time{})
+ 	return true
+ }
+ 
+-func (g *responseGuard) flush() {
+-	g.access.Lock()
+-	defer g.access.Unlock()
+-	if flusher, ok := g.writer.(http.Flusher); ok && !g.closed {
+-		flusher.Flush()
+-	}
+-}
+-
+ func (g *responseGuard) close() {
++	timer := time.AfterFunc(writeFinishGrace, func() {
++		g.controllerAccess.Lock()
++		defer g.controllerAccess.Unlock()
++		if !g.finished {
++			_ = g.controller.SetWriteDeadline(time.Now())
++		}
++	})
+ 	g.access.Lock()
+ 	g.closed = true
+ 	g.access.Unlock()
++
++	g.controllerAccess.Lock()
++	g.finished = true
++	g.controllerAccess.Unlock()
++	timer.Stop()
+ }
+diff --git a/transport/v2rayxhttp/server_session.go b/transport/v2rayxhttp/server_session.go
+--- a/transport/v2rayxhttp/server_session.go	2026-12-26 00:38:07.556557244 +0300
++++ b/transport/v2rayxhttp/server_session.go	2026-12-26 00:38:56.635945403 +0300
+@@ -45,16 +45,17 @@
+ 	maxBytes   int
+ 	// stalledSince is when the buffer last became non-empty without the
+ 	// packet the reader needs; zero when not stalled.
+-	stalledSince  time.Time
+-	streamSeq     uint64
+-	streaming     bool
+-	streamOne     bool
+-	handshakeDone bool
+-	uploadEOF     bool
+-	downloading   bool
+-	closed        bool
+-	readDeadline  time.Time
+-	readTimer     *time.Timer
++	stalledSince        time.Time
++	streamSeq           uint64
++	streaming           bool
++	streamOne           bool
++	handshakeDone       bool
++	preHandshakeTracked bool
++	uploadEOF           bool
++	downloading         bool
++	closed              bool
++	readDeadline        time.Time
++	readTimer           *time.Timer
+ }
+ 
+ func newServerSession(server *Server, id string) *serverSession {
+@@ -63,7 +64,6 @@
+ 		id:         id,
+ 		created:    timeNow(),
+ 		done:       make(chan struct{}),
+-		packets:    make(map[uint64][]byte),
+ 		maxPackets: server.maxBufferedPosts,
+ 		maxBytes:   server.maxBufferedBytes,
+ 	}
+@@ -138,6 +138,9 @@
+ 		}
+ 		s.cond.Wait()
+ 	}
++	if s.packets == nil {
++		s.packets = make(map[uint64][]byte)
++	}
+ 	s.packets[seq] = payload
+ 	s.buffered += len(payload)
+ 	s.updateStallLocked()
+@@ -230,25 +233,34 @@
+ 	s.cond.Broadcast()
+ }
+ 
++// isHandshakeDone reports whether handler.NewConnectionEx has returned.
++func (s *serverSession) isHandshakeDone() bool {
++	s.access.Lock()
++	done := s.handshakeDone
++	s.access.Unlock()
++	return done
++}
++
+ // markHandshakeDone records that handler.NewConnectionEx has returned
+ // (authenticated and routed, or rejected).
+ func (s *serverSession) markHandshakeDone() {
+ 	s.access.Lock()
++	already := s.handshakeDone || s.closed
+ 	s.handshakeDone = true
+ 	s.access.Unlock()
++	if !already {
++		s.server.finishPreHandshake(s)
++	}
+ }
+ 
+ // expired reports whether the janitor should drop the session.
+-func (s *serverSession) expired(now time.Time, timeout time.Duration) bool {
++func (s *serverSession) expired(now time.Time, timeout, preHandshakeTimeout time.Duration) bool {
+ 	s.access.Lock()
+ 	defer s.access.Unlock()
+ 	if s.closed {
+ 		return true
+ 	}
+-	if !s.downloading && now.Sub(s.created) > timeout {
+-		return true
+-	}
+-	if s.downloading && !s.handshakeDone && now.Sub(s.created) > timeout {
++	if !s.handshakeDone && now.Sub(s.created) > preHandshakeTimeout {
+ 		return true
+ 	}
+ 	if s.streamOne && s.nextSeq == 0 && len(s.packets) == 0 && !s.uploadEOF && now.Sub(s.created) > timeout {
+@@ -296,10 +308,12 @@
+ 	localAddr  net.Addr
+ 	remoteAddr net.Addr
+ 
+-	writeAccess sync.Mutex
+-	writeClosed bool
+-	done        chan struct{}
+-	closeOnce   sync.Once
++	writeAccess      sync.Mutex
++	writeClosed      bool
++	controllerAccess sync.Mutex
++	finished         bool
++	done             chan struct{}
++	closeOnce        sync.Once
+ }
+ 
+ func newServerConn(session *serverSession, writer http.ResponseWriter, flusher http.Flusher, request *http.Request) *serverConn {
+@@ -345,15 +359,24 @@
+ 	return nil
+ }
+ 
+-// finish forbids further writes before the handler returns. A Write blocked
+-// on a stalled peer is forced out with a write deadline after a grace.
++// finish forbids further writes and controller calls before the handler
++// returns. A Write blocked on a stalled peer is forced out with a write
++// deadline after a grace.
+ func (c *serverConn) finish() {
+ 	timer := time.AfterFunc(writeFinishGrace, func() {
+-		_ = c.controller.SetWriteDeadline(time.Now())
++		c.controllerAccess.Lock()
++		defer c.controllerAccess.Unlock()
++		if !c.finished {
++			_ = c.controller.SetWriteDeadline(time.Now())
++		}
+ 	})
+ 	c.writeAccess.Lock()
+ 	c.writeClosed = true
+ 	c.writeAccess.Unlock()
++
++	c.controllerAccess.Lock()
++	c.finished = true
++	c.controllerAccess.Unlock()
+ 	timer.Stop()
+ }
+ 
+@@ -372,6 +395,11 @@
+ 
+ // SetWriteDeadline is best effort: HTTP/2 and HTTP/1.1 responses support it.
+ func (c *serverConn) SetWriteDeadline(t time.Time) error {
++	c.controllerAccess.Lock()
++	defer c.controllerAccess.Unlock()
++	if c.finished {
++		return net.ErrClosed
++	}
+ 	_ = c.controller.SetWriteDeadline(t)
+ 	return nil
+ }
+diff --git a/transport/v2rayxhttp/server_test.go b/transport/v2rayxhttp/server_test.go
+--- a/transport/v2rayxhttp/server_test.go	2026-12-26 00:38:07.556796257 +0300
++++ b/transport/v2rayxhttp/server_test.go	2026-12-26 00:38:56.636070485 +0300
+@@ -8,11 +8,13 @@
+ import (
+ 	"bytes"
+ 	"context"
++	"crypto/tls"
+ 	"errors"
+ 	"io"
+ 	"net"
+ 	"net/http"
+ 	"net/http/httptest"
++	"os"
+ 	"runtime"
+ 	"strconv"
+ 	"strings"
+@@ -25,6 +27,8 @@
+ 	"github.com/sagernet/sing/common/json/badoption"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	N "github.com/sagernet/sing/common/network"
++
++	"golang.org/x/net/http2"
+ )
+ 
+ // captureHandler hands every accepted conn to the test.
+@@ -144,8 +148,6 @@
+ 		{"stream-one no path slash", "POST", "/xh", "example.com", pad, http.StatusNotFound},
+ 		{"stream-one no padding", "POST", "/xh/", "example.com", "", http.StatusBadRequest},
+ 		{"stream-one short padding", "POST", "/xh/", "example.com:443", "https://example.com/?x_padding=00", http.StatusBadRequest},
+-		{"get without session", "GET", "/xh/", "example.com", pad, http.StatusBadRequest},
+-		{"missing session with seq", "POST", "/xh//0", "example.com", pad, http.StatusBadRequest},
+ 		{"bad seq", "POST", "/xh/s/x1", "example.com", pad, http.StatusBadRequest},
+ 	}
+ 	for _, c := range cases {
+@@ -194,14 +196,21 @@
+ 		t.Errorf("packet-up on a stream-up server: %d", got)
+ 	}
+ 	// Mirrors Xray v26.11.9: stream-up server accepts stream-one requests.
++	streamDone := make(chan bool, 1)
++	go func() {
++		select {
++		case conn := <-stream.handler.conns:
++			_ = conn.Close()
++			streamDone <- true
++		case <-time.After(2 * time.Second):
++			streamDone <- false
++		}
++	}()
+ 	streamResp := stream.request(t, context.Background(), http.MethodPost, "/xh/", bytes.NewReader([]byte("x")))
+ 	if streamResp.StatusCode != http.StatusOK {
+ 		t.Errorf("stream-one on a stream-up server: %d, want 200", streamResp.StatusCode)
+ 	}
+-	select {
+-	case conn := <-stream.handler.conns:
+-		_ = conn.Close()
+-	case <-time.After(2 * time.Second):
++	if !<-streamDone {
+ 		t.Fatal("stream-one on stream-up server did not deliver conn")
+ 	}
+ 	_, _ = io.Copy(io.Discard, streamResp.Body)
+@@ -217,14 +226,21 @@
+ 	if got := one.status(t, http.MethodGet, "/xh/a", nil); got != http.StatusBadRequest {
+ 		t.Errorf("download on a stream-one server: %d", got)
+ 	}
++	oneDone := make(chan bool, 1)
++	go func() {
++		select {
++		case conn := <-one.handler.conns:
++			_ = conn.Close()
++			oneDone <- true
++		case <-time.After(2 * time.Second):
++			oneDone <- false
++		}
++	}()
+ 	oneResp := one.request(t, context.Background(), http.MethodPost, "/xh/", bytes.NewReader([]byte("x")))
+ 	if oneResp.StatusCode != http.StatusOK {
+ 		t.Errorf("stream-one on a stream-one server: %d, want 200", oneResp.StatusCode)
+ 	}
+-	select {
+-	case conn := <-one.handler.conns:
+-		_ = conn.Close()
+-	case <-time.After(2 * time.Second):
++	if !<-oneDone {
+ 		t.Fatal("stream-one on stream-one server did not deliver conn")
+ 	}
+ 	_, _ = io.Copy(io.Discard, oneResp.Body)
+@@ -685,18 +701,31 @@
+ 						t.Fatal(err)
+ 					}
+ 					r.Header.Set("Referer", ts.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
+-					resp, err := ts.Client().Do(r)
+-					if err != nil {
+-						t.Fatal(err)
+-					}
++					respCh := make(chan *http.Response, 1)
++					errCh := make(chan error, 1)
++					go func() {
++						resp, err := ts.Client().Do(r)
++						if err != nil {
++							errCh <- err
++							return
++						}
++						respCh <- resp
++					}()
+ 					if !partialHandshake {
+ 						c := <-handler.(*captureHandler).conns
+ 						_ = c.Close()
+ 					} else {
+ 						<-handlerErr
+ 					}
+-					_, _ = io.Copy(io.Discard, resp.Body)
+-					_ = resp.Body.Close()
++					select {
++					case resp := <-respCh:
++						_, _ = io.Copy(io.Discard, resp.Body)
++						_ = resp.Body.Close()
++					case err := <-errCh:
++						t.Fatal(err)
++					case <-time.After(3 * time.Second):
++						t.Fatal("warmup stream-one response timed out")
++					}
+ 				}
+ 				warmResp()
+ 				waitFor(t, "warmup session removed", func() bool { return server.SessionCount() == 0 })
+@@ -706,11 +735,16 @@
+ 					reader, writer := io.Pipe()
+ 					req, _ := http.NewRequest(http.MethodPost, ts.URL+"/xh/", reader)
+ 					req.Header.Set("Referer", ts.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
+-					resp, err := ts.Client().Do(req)
+-					if err != nil {
+-						_ = writer.Close()
+-						t.Fatal(err)
+-					}
++					respCh := make(chan *http.Response, 1)
++					errCh := make(chan error, 1)
++					go func() {
++						r, err := ts.Client().Do(req)
++						if err != nil {
++							errCh <- err
++							return
++						}
++						respCh <- r
++					}()
+ 					if partialHandshake {
+ 						if _, err := writer.Write([]byte("12345")); err != nil {
+ 							_ = writer.Close()
+@@ -719,6 +753,16 @@
+ 					}
+ 					// Never finish sending body or close writer: janitor must drop it.
+ 					waitFor(t, "stalled stream-one session dropped", func() bool { return server.SessionCount() == 0 })
++					var resp *http.Response
++					select {
++					case resp = <-respCh:
++					case err := <-errCh:
++						_ = writer.Close()
++						t.Fatal(err)
++					case <-time.After(3 * time.Second):
++						_ = writer.Close()
++						t.Fatal("stalled stream-one response did not arrive after session timeout")
++					}
+ 					done := make(chan struct{})
+ 					go func() {
+ 						_, _ = io.Copy(io.Discard, resp.Body)
+@@ -753,13 +797,26 @@
+ 		// Warm up HTTP/2 client+server connection pool before measuring baseline.
+ 		warmReq, _ := http.NewRequest(http.MethodPost, ts.http.URL+"/xh/", bytes.NewReader([]byte("w")))
+ 		warmReq.Header.Set("Referer", ts.http.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
+-		warmResp, err := ts.http.Client().Do(warmReq)
+-		if err != nil {
++		warmRespCh := make(chan *http.Response, 1)
++		warmErrCh := make(chan error, 1)
++		go func() {
++			resp, err := ts.http.Client().Do(warmReq)
++			if err != nil {
++				warmErrCh <- err
++				return
++			}
++			warmRespCh <- resp
++		}()
++		_ = (<-ts.handler.conns).Close()
++		select {
++		case warmResp := <-warmRespCh:
++			_, _ = io.Copy(io.Discard, warmResp.Body)
++			_ = warmResp.Body.Close()
++		case err := <-warmErrCh:
+ 			t.Fatal(err)
++		case <-time.After(3 * time.Second):
++			t.Fatal("warmup stream-one response timed out")
+ 		}
+-		_ = (<-ts.handler.conns).Close()
+-		_, _ = io.Copy(io.Discard, warmResp.Body)
+-		_ = warmResp.Body.Close()
+ 		waitFor(t, "warmup session removed", func() bool { return ts.SessionCount() == 0 })
+ 		baseG := runtime.NumGoroutine()
+ 
+@@ -767,14 +824,29 @@
+ 			reader, writer := io.Pipe()
+ 			req, _ := http.NewRequest(http.MethodPost, ts.http.URL+"/xh/", reader)
+ 			req.Header.Set("Referer", ts.http.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
+-			resp, err := ts.http.Client().Do(req)
+-			if err != nil {
+-				_ = writer.Close()
+-				t.Fatal(err)
+-			}
++			respCh := make(chan *http.Response, 1)
++			errCh := make(chan error, 1)
++			go func() {
++				r, err := ts.http.Client().Do(req)
++				if err != nil {
++					errCh <- err
++					return
++				}
++				respCh <- r
++			}()
+ 			srvConn := <-ts.handler.conns
+ 			start := time.Now()
+ 			_ = srvConn.Close()
++			var resp *http.Response
++			select {
++			case resp = <-respCh:
++			case err := <-errCh:
++				_ = writer.Close()
++				t.Fatal(err)
++			case <-time.After(2 * time.Second):
++				_ = writer.Close()
++				t.Fatal("response remained open > 2s after conn.Close()")
++			}
+ 			done := make(chan struct{})
+ 			go func() {
+ 				_, _ = io.Copy(io.Discard, resp.Body)
+@@ -819,3 +891,707 @@
+ 		time.Sleep(10 * time.Millisecond)
+ 	}
+ }
++
++func TestServerConnDeadlineAfterFinishNoPanic(t *testing.T) {
++	ts := newTestServer(t, option.V2RayXHTTPOptions{Mode: modeStreamOne})
++	req, err := http.NewRequest(http.MethodPost, ts.http.URL+"/xh/", bytes.NewReader([]byte("x")))
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Header.Set("Referer", ts.http.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
++
++	respCh := make(chan *http.Response, 1)
++	go func() {
++		r, err := ts.http.Client().Do(req)
++		if err == nil {
++			respCh <- r
++		}
++	}()
++
++	srvConn := <-ts.handler.conns
++	_ = srvConn.Close()
++	resp := <-respCh
++	_, _ = io.Copy(io.Discard, resp.Body)
++	_ = resp.Body.Close()
++	waitFor(t, "stream-one session removed", func() bool { return ts.SessionCount() == 0 })
++
++	// ServeHTTP has returned; ResponseController must not be called on the
++	// finished HTTP/2 responseWriter.
++	if err := srvConn.SetWriteDeadline(time.Now().Add(time.Second)); !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("SetWriteDeadline after finish = %v, want net.ErrClosed", err)
++	}
++	if err := srvConn.SetDeadline(time.Now().Add(time.Second)); !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("SetDeadline after finish = %v, want net.ErrClosed", err)
++	}
++	_ = srvConn.SetReadDeadline(time.Now().Add(time.Second))
++
++	t.Run("finish-timer-race", func(t *testing.T) {
++		origGrace := writeFinishGrace
++		writeFinishGrace = 15 * time.Millisecond
++		t.Cleanup(func() { writeFinishGrace = origGrace })
++
++		rw := newFinishRaceWriter()
++		sess := newServerSession(ts.Server, "")
++		req, _ := http.NewRequest(http.MethodPost, "https://example.com/xh/", nil)
++		conn := newServerConn(sess, rw, rw, req)
++
++		writeDone := make(chan error, 1)
++		go func() {
++			_, err := conn.Write([]byte("x"))
++			writeDone <- err
++		}()
++		<-rw.inWrite
++		go func() {
++			time.Sleep(30 * time.Millisecond)
++			rw.unblockWrite()
++		}()
++		conn.finish()
++		rw.markFinished()
++		<-writeDone
++		time.Sleep(40 * time.Millisecond)
++		if rw.deadlineAfterFinish() {
++			t.Fatal("finish timer called SetWriteDeadline after finish() returned")
++		}
++	})
++}
++
++type finishRaceWriter struct {
++	header   http.Header
++	inWrite  chan struct{}
++	unblock  chan struct{}
++	once     sync.Once
++	mu       sync.Mutex
++	finished bool
++	raced    bool
++}
++
++func newFinishRaceWriter() *finishRaceWriter {
++	return &finishRaceWriter{
++		header:  make(http.Header),
++		inWrite: make(chan struct{}, 1),
++		unblock: make(chan struct{}),
++	}
++}
++
++func (w *finishRaceWriter) Header() http.Header { return w.header }
++func (w *finishRaceWriter) WriteHeader(int)     {}
++func (w *finishRaceWriter) Flush()              {}
++func (w *finishRaceWriter) unblockWrite()       { w.once.Do(func() { close(w.unblock) }) }
++func (w *finishRaceWriter) Write(p []byte) (int, error) {
++	select {
++	case w.inWrite <- struct{}{}:
++	default:
++	}
++	<-w.unblock
++	return len(p), nil
++}
++func (w *finishRaceWriter) SetWriteDeadline(time.Time) error {
++	w.mu.Lock()
++	if w.finished {
++		w.raced = true
++	}
++	w.mu.Unlock()
++	return nil
++}
++func (w *finishRaceWriter) markFinished() {
++	w.mu.Lock()
++	w.finished = true
++	w.mu.Unlock()
++}
++func (w *finishRaceWriter) deadlineAfterFinish() bool {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	return w.raced
++}
++
++func TestServerPreHandshakeLimitAndTimeout(t *testing.T) {
++	t.Run("pre-handshake-cap", func(t *testing.T) {
++		gate := make(chan struct{})
++		defer close(gate)
++		var authMode sync.Mutex
++		blockHandshake := false
++		handler := funcHandler(func(ctx context.Context, conn net.Conn) {
++			authMode.Lock()
++			wait := blockHandshake
++			authMode.Unlock()
++			if wait {
++				<-gate
++			}
++		})
++		server, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{
++			Path:              "/xh",
++			Mode:              modeAuto,
++			ServerMaxSessions: 16,
++		}, nil, handler)
++		if err != nil {
++			t.Fatal(err)
++		}
++		server.janitorOnce.Do(func() { go server.janitor() })
++		ts := httptest.NewUnstartedServer(server)
++		ts.EnableHTTP2 = true
++		ts.StartTLS()
++		t.Cleanup(func() {
++			ts.Close()
++			_ = server.Close()
++		})
++
++		// First establish 2 authenticated sessions.
++		for i := 0; i < 2; i++ {
++			id := "auth-" + strconv.Itoa(i)
++			ctx, cancel := context.WithCancel(context.Background())
++			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/xh/"+id, nil)
++			req.Header.Set("Referer", ts.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
++			resp, err := ts.Client().Do(req)
++			if err != nil {
++				cancel()
++				t.Fatal(err)
++			}
++			t.Cleanup(func() {
++				cancel()
++				_ = resp.Body.Close()
++			})
++		}
++
++		// Now block NewConnectionEx so subsequent sessions stay pre-handshake.
++		authMode.Lock()
++		blockHandshake = true
++		authMode.Unlock()
++
++		// At maxSessions=16, pre-handshake sessions must be capped well below 16
++		// (e.g. 4 = 25%) so unauthenticated probes cannot exhaust all 16 slots.
++		accepted := 0
++		rejected := false
++		for i := 0; i < 16; i++ {
++			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/xh/pre-"+strconv.Itoa(i)+"/0", bytes.NewReader([]byte("x")))
++			req.Header.Set("Referer", ts.URL+"/xh/?x_padding="+strings.Repeat("0", 200))
++			resp, err := ts.Client().Do(req)
++			if err != nil {
++				t.Fatal(err)
++			}
++			_ = resp.Body.Close()
++			if resp.StatusCode == http.StatusServiceUnavailable {
++				rejected = true
++				break
++			}
++			if resp.StatusCode != http.StatusOK {
++				t.Fatalf("unexpected status %d", resp.StatusCode)
++			}
++			accepted++
++		}
++		if !rejected || accepted >= 14 {
++			t.Fatalf("pre-handshake probes accepted=%d rejected=%v, want capped below maxSessions", accepted, rejected)
++		}
++	})
++
++	t.Run("pre-handshake-short-timeout", func(t *testing.T) {
++		server, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{
++			Path: "/xh",
++			Mode: modeAuto,
++		}, nil, &captureHandler{conns: make(chan net.Conn, 16)})
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = server.Close() })
++
++		now := time.Now()
++		// Pre-handshake packet-up session.
++		s1, err := server.upsertSession("pre-pkt")
++		if err != nil {
++			t.Fatal(err)
++		}
++		// Pre-handshake stream-one session.
++		s2, err := server.newStreamOneSession()
++		if err != nil {
++			t.Fatal(err)
++		}
++		// Post-handshake idle session.
++		s3, err := server.upsertSession("authed")
++		if err != nil {
++			t.Fatal(err)
++		}
++		s3.attachDownload()
++		s3.markHandshakeDone()
++
++		// At 5s (legitimate slow start), all three survive.
++		server.reap(now.Add(5 * time.Second))
++		if got := server.SessionCount(); got != 3 {
++			t.Fatalf("SessionCount at 5s = %d, want 3", got)
++		}
++		// At 11s (> 10s pre-handshake timeout, < 30s sessionTimeout), pre-handshake
++		// sessions are evicted while the authenticated session remains.
++		server.reap(now.Add(11 * time.Second))
++		if got := server.SessionCount(); got != 1 {
++			t.Fatalf("SessionCount at 11s = %d, want 1 (only authed session)", got)
++		}
++		_ = s1
++		_ = s2
++		s3.close()
++	})
++
++	t.Run("no-large-buffer-before-first-data", func(t *testing.T) {
++		server, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{
++			Path: "/xh",
++			Mode: modeStreamOne,
++		}, nil, &captureHandler{conns: make(chan net.Conn, 128)})
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = server.Close() })
++
++		const count = 64
++		readers := make([]*io.PipeWriter, 0, count)
++		doneCh := make(chan struct{}, count)
++
++		var before, after runtime.MemStats
++		runtime.GC()
++		runtime.ReadMemStats(&before)
++		for i := 0; i < count; i++ {
++			s, err := server.newStreamOneSession()
++			if err != nil {
++				t.Fatal(err)
++			}
++			pr, pw := io.Pipe()
++			readers = append(readers, pw)
++			go func(sess *serverSession) {
++				defer func() { doneCh <- struct{}{} }()
++				server.pumpStreamBody(context.Background(), sess, pr)
++			}(s)
++		}
++		time.Sleep(100 * time.Millisecond)
++		runtime.ReadMemStats(&after)
++		allocDelta := after.TotalAlloc - before.TotalAlloc
++		for _, pw := range readers {
++			_ = pw.Close()
++		}
++		for i := 0; i < count; i++ {
++			<-doneCh
++		}
++		// 64 * 32 KiB = 2 MiB; before first data we should stay well below 512 KiB.
++		if allocDelta >= 512<<10 {
++			t.Fatalf("allocated %d bytes for %d idle stream bodies before first data, want < 512 KiB", allocDelta, count)
++		}
++	})
++}
++
++type funcHandler func(ctx context.Context, conn net.Conn)
++
++func (f funcHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
++	f(ctx, conn)
++}
++
++func TestServerIdleTimeoutAndKeepaliveDeadline(t *testing.T) {
++	t.Run("http-server-idle-timeout-set", func(t *testing.T) {
++		ts := newTestServer(t, option.V2RayXHTTPOptions{})
++		if ts.Server.httpServer.IdleTimeout <= 0 {
++			t.Fatalf("httpServer.IdleTimeout = %v, want > 0", ts.Server.httpServer.IdleTimeout)
++		}
++	})
++
++	t.Run("http2-idle-conn-vs-active-stream", func(t *testing.T) {
++		origIdle := defaultServerIdleTimeout
++		defaultServerIdleTimeout = 150 * time.Millisecond
++		t.Cleanup(func() { defaultServerIdleTimeout = origIdle })
++
++		ln, err := net.Listen("tcp", "127.0.0.1:0")
++		if err != nil {
++			t.Fatal(err)
++		}
++		handler := &captureHandler{conns: make(chan net.Conn, 8)}
++		server, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{Path: "/xh"}, nil, handler)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var closedMu sync.Mutex
++		closedConns := 0
++		server.httpServer.ConnState = func(_ net.Conn, st http.ConnState) {
++			if st == http.StateClosed {
++				closedMu.Lock()
++				closedConns++
++				closedMu.Unlock()
++			}
++		}
++		t.Cleanup(func() {
++			_ = server.Close()
++			_ = ln.Close()
++		})
++		go func() { _ = server.Serve(ln) }()
++
++		tr := &http2.Transport{
++			AllowHTTP: true,
++			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
++				return (&net.Dialer{}).DialContext(ctx, network, addr)
++			},
++		}
++		t.Cleanup(tr.CloseIdleConnections)
++		client := &http.Client{Transport: tr}
++		baseURL := "http://" + ln.Addr().String()
++		pad := strings.Repeat("0", 150)
++
++		// 1. One completed request, then idle connection with 0 active streams -> closed after IdleTimeout.
++		req, _ := http.NewRequest(http.MethodPost, baseURL+"/xh/s1/0", bytes.NewReader([]byte("x")))
++		req.Header.Set("Referer", baseURL+"/xh/?x_padding="+pad)
++		resp, err := client.Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, _ = io.Copy(io.Discard, resp.Body)
++		_ = resp.Body.Close()
++
++		waitFor(t, "idle h2 connection closed after IdleTimeout", func() bool {
++			closedMu.Lock()
++			defer closedMu.Unlock()
++			return closedConns >= 1
++		})
++
++		// 2. Active download stream stays open past IdleTimeout (300ms > 150ms).
++		ctx, cancel := context.WithCancel(context.Background())
++		t.Cleanup(cancel)
++		dlReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/xh/s2", nil)
++		dlReq.Header.Set("Referer", baseURL+"/xh/?x_padding="+pad)
++		dlResp, err := client.Do(dlReq)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = dlResp.Body.Close() })
++		srvConn := <-handler.conns
++		t.Cleanup(func() { _ = srvConn.Close() })
++
++		time.Sleep(300 * time.Millisecond)
++		if _, err := srvConn.Write([]byte("still-alive")); err != nil {
++			t.Fatalf("active stream cut by IdleTimeout: %v", err)
++		}
++		buf := make([]byte, len("still-alive"))
++		if _, err := io.ReadFull(dlResp.Body, buf); err != nil || string(buf) != "still-alive" {
++			t.Fatalf("active stream read = %q %v", buf, err)
++		}
++	})
++
++	t.Run("stream-up-keepalive-write-deadline", func(t *testing.T) {
++		origTimeout := streamUpWriteTimeout
++		streamUpWriteTimeout = 80 * time.Millisecond
++		t.Cleanup(func() { streamUpWriteTimeout = origTimeout })
++
++		rw := newBlockingDeadlineWriter()
++		guard := newResponseGuard(rw)
++		done := make(chan bool, 1)
++		go func() {
++			done <- guard.write([]byte("XXXX"))
++		}()
++		select {
++		case ok := <-done:
++			if ok {
++				t.Fatal("guard.write succeeded on blocked writer")
++			}
++		case <-time.After(2 * time.Second):
++			rw.unblock()
++			t.Fatal("guard.write hung without write deadline on non-reading client")
++		}
++		guard.close()
++	})
++}
++
++type blockingDeadlineWriter struct {
++	header   http.Header
++	mu       sync.Mutex
++	deadline time.Time
++	unblockC chan struct{}
++	once     sync.Once
++}
++
++func newBlockingDeadlineWriter() *blockingDeadlineWriter {
++	return &blockingDeadlineWriter{
++		header:   make(http.Header),
++		unblockC: make(chan struct{}),
++	}
++}
++
++func (w *blockingDeadlineWriter) Header() http.Header { return w.header }
++func (w *blockingDeadlineWriter) WriteHeader(int)     {}
++func (w *blockingDeadlineWriter) Flush()              {}
++func (w *blockingDeadlineWriter) SetWriteDeadline(t time.Time) error {
++	w.mu.Lock()
++	w.deadline = t
++	w.mu.Unlock()
++	if !t.IsZero() {
++		delay := time.Until(t)
++		if delay <= 0 {
++			w.unblock()
++		} else {
++			time.AfterFunc(delay, w.unblock)
++		}
++	}
++	return nil
++}
++func (w *blockingDeadlineWriter) unblock() {
++	w.once.Do(func() { close(w.unblockC) })
++}
++func (w *blockingDeadlineWriter) Write(p []byte) (int, error) {
++	<-w.unblockC
++	w.mu.Lock()
++	d := w.deadline
++	w.mu.Unlock()
++	if !d.IsZero() && !time.Now().Before(d) {
++		return 0, os.ErrDeadlineExceeded
++	}
++	return len(p), nil
++}
++
++func TestServerXrayProbingParity(t *testing.T) {
++	ts := newTestServer(t, option.V2RayXHTTPOptions{Mode: modeAuto})
++	pad := strings.Repeat("0", 150)
++	ref := ts.http.URL + "/xh/?x_padding=" + pad
++
++	// Methods accepted by Xray v26.11.9 on stream-one and stream-up.
++	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodHead, http.MethodOptions, http.MethodGet} {
++		req, _ := http.NewRequest(method, ts.http.URL+"/xh/", bytes.NewReader(nil))
++		req.Header.Set("Referer", ref)
++		respCh := make(chan *http.Response, 1)
++		errCh := make(chan error, 1)
++		go func() {
++			r, err := ts.http.Client().Do(req)
++			if err != nil {
++				errCh <- err
++				return
++			}
++			respCh <- r
++		}()
++		select {
++		case c := <-ts.handler.conns:
++			_ = c.Close()
++		case <-time.After(300 * time.Millisecond):
++		}
++		var resp *http.Response
++		select {
++		case resp = <-respCh:
++		case err := <-errCh:
++			t.Fatalf("%s /xh/: %v", method, err)
++		case <-time.After(2 * time.Second):
++			t.Fatalf("%s /xh/: timed out", method)
++		}
++		_, _ = io.Copy(io.Discard, resp.Body)
++		_ = resp.Body.Close()
++		if resp.StatusCode != http.StatusOK {
++			t.Errorf("%s /xh/: status %d, want 200 (Xray parity)", method, resp.StatusCode)
++		}
++	}
++
++	// Double-slash paths treated as stream-one by Xray v26.11.9.
++	for _, p := range []string{"/xh//", "/xh//0", "/xh//sess"} {
++		for _, method := range []string{http.MethodPost, http.MethodGet} {
++			req, _ := http.NewRequest(method, ts.http.URL+p, bytes.NewReader(nil))
++			req.Header.Set("Referer", ref)
++			respCh := make(chan *http.Response, 1)
++			errCh := make(chan error, 1)
++			go func() {
++				r, err := ts.http.Client().Do(req)
++				if err != nil {
++					errCh <- err
++					return
++				}
++				respCh <- r
++			}()
++			select {
++			case c := <-ts.handler.conns:
++				_ = c.Close()
++			case <-time.After(300 * time.Millisecond):
++			}
++			var resp *http.Response
++			select {
++			case resp = <-respCh:
++			case err := <-errCh:
++				t.Fatalf("%s %s: %v", method, p, err)
++			case <-time.After(2 * time.Second):
++				t.Fatalf("%s %s: timed out", method, p)
++			}
++			_, _ = io.Copy(io.Discard, resp.Body)
++			_ = resp.Body.Close()
++			if resp.StatusCode != http.StatusOK {
++				t.Errorf("%s %s: status %d, want 200 (Xray parity)", method, p, resp.StatusCode)
++			}
++		}
++	}
++
++	// Invalid Referer fallback in non-obfs mode (matches Xray v26.11.9).
++	for _, tc := range []struct {
++		name    string
++		target  string
++		headers map[string]string
++		want    int
++	}{
++		{"malformed-ref+query", "/xh/?x_padding=" + pad, map[string]string{"Referer": "http://[::1"}, http.StatusOK},
++		{"malformed-ref+cookie", "/xh/", map[string]string{"Referer": "http://[::1", "Cookie": "x_padding=" + pad}, http.StatusOK},
++		{"malformed-ref+xpadhdr", "/xh/", map[string]string{"Referer": "http://[::1", "X-Padding": pad}, http.StatusBadRequest},
++		{"valid-ref-nopad+query", "/xh/?x_padding=" + pad, map[string]string{"Referer": "http://example.com/"}, http.StatusBadRequest},
++		{"empty-ref+cookie", "/xh/", map[string]string{"Cookie": "x_padding=" + pad}, http.StatusBadRequest},
++	} {
++		req, _ := http.NewRequest(http.MethodPost, ts.http.URL+tc.target, bytes.NewReader(nil))
++		for k, v := range tc.headers {
++			req.Header.Set(k, v)
++		}
++		respCh := make(chan *http.Response, 1)
++		go func() {
++			r, err := ts.http.Client().Do(req)
++			if err == nil {
++				respCh <- r
++			}
++		}()
++		if tc.want == http.StatusOK {
++			select {
++			case c := <-ts.handler.conns:
++				_ = c.Close()
++			case <-time.After(2 * time.Second):
++				t.Fatalf("%s: no conn delivered", tc.name)
++			}
++		}
++		resp := <-respCh
++		_, _ = io.Copy(io.Discard, resp.Body)
++		_ = resp.Body.Close()
++		if resp.StatusCode != tc.want {
++			t.Errorf("%s: status %d, want %d", tc.name, resp.StatusCode, tc.want)
++		}
++	}
++
++	// stream-up accepts non-GET HTTP methods (matches Xray v26.11.9).
++	for i, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodHead, http.MethodOptions} {
++		sid := "sup-" + strconv.Itoa(i)
++		req, _ := http.NewRequest(method, ts.http.URL+"/xh/"+sid, bytes.NewReader(nil))
++		req.Header.Set("Referer", ref)
++		respCh := make(chan *http.Response, 1)
++		errCh := make(chan error, 1)
++		go func() {
++			r, err := ts.http.Client().Do(req)
++			if err != nil {
++				errCh <- err
++				return
++			}
++			respCh <- r
++		}()
++		waitFor(t, method+" stream-up session created", func() bool { return ts.SessionCount() == 1 })
++		conn, dlResp := ts.openDownload(t, sid)
++		_ = conn.Close()
++		_ = dlResp.Body.Close()
++		var resp *http.Response
++		select {
++		case resp = <-respCh:
++		case err := <-errCh:
++			t.Fatalf("%s stream-up: %v", method, err)
++		case <-time.After(3 * time.Second):
++			t.Fatalf("%s stream-up: timed out", method)
++		}
++		_, _ = io.Copy(io.Discard, resp.Body)
++		_ = resp.Body.Close()
++		if resp.StatusCode != http.StatusOK {
++			t.Errorf("%s stream-up: status %d, want 200", method, resp.StatusCode)
++		}
++		waitFor(t, method+" stream-up session removed", func() bool { return ts.SessionCount() == 0 })
++	}
++
++	// packet-up mode rejects <base>/, <base>//, <base>//0, and GET <base>/ (matches Xray v26.11.9).
++	pktTS := newTestServer(t, option.V2RayXHTTPOptions{Mode: modePacketUp})
++	for _, p := range []string{"/xh/", "/xh//", "/xh//0"} {
++		for _, method := range []string{http.MethodPost, http.MethodGet} {
++			req, _ := http.NewRequest(method, pktTS.http.URL+p, bytes.NewReader(nil))
++			req.Header.Set("Referer", ref)
++			resp, err := pktTS.http.Client().Do(req)
++			if err != nil {
++				t.Fatalf("packet-up %s %s: %v", method, p, err)
++			}
++			_ = resp.Body.Close()
++			if resp.StatusCode != http.StatusBadRequest {
++				t.Errorf("packet-up %s %s: status %d, want 400", method, p, resp.StatusCode)
++			}
++		}
++	}
++
++	// No 200 OK before first downstream write on stream-one and stream-up,
++	// while download GET returns 200 immediately (matches Xray v26.11.9).
++	t.Run("no-200-before-data", func(t *testing.T) {
++		pr, pw := io.Pipe()
++		t.Cleanup(func() {
++			_ = pw.Close()
++			select {
++			case c := <-ts.handler.conns:
++				_ = c.Close()
++			default:
++			}
++		})
++		req, _ := http.NewRequest(http.MethodPost, ts.http.URL+"/xh/", pr)
++		req.Header.Set("Referer", ref)
++		respCh := make(chan int, 1)
++		go func() {
++			r, err := ts.http.Client().Do(req)
++			if err != nil {
++				return
++			}
++			respCh <- r.StatusCode
++			_, _ = io.Copy(io.Discard, r.Body)
++			_ = r.Body.Close()
++		}()
++		select {
++		case code := <-respCh:
++			t.Fatalf("stream-one returned HTTP %d before first data (Xray withholds 200)", code)
++		case <-time.After(200 * time.Millisecond):
++		}
++		select {
++		case c := <-ts.handler.conns:
++			_ = c.Close()
++		case <-time.After(2 * time.Second):
++			t.Fatal("handler did not receive stream-one conn")
++		}
++		_ = pw.Close()
++		select {
++		case code := <-respCh:
++			if code != http.StatusOK {
++				t.Fatalf("final status = %d, want 200", code)
++			}
++		case <-time.After(2 * time.Second):
++			t.Fatal("stream-one did not finish after close")
++		}
++
++		// stream-up POST also withholds 200 before data/EOF.
++		suPR, suPW := io.Pipe()
++		t.Cleanup(func() { _ = suPW.Close() })
++		suReq, _ := http.NewRequest(http.MethodPost, ts.http.URL+"/xh/su-no200", suPR)
++		suReq.Header.Set("Referer", ref)
++		suRespCh := make(chan int, 1)
++		go func() {
++			r, err := ts.http.Client().Do(suReq)
++			if err != nil {
++				return
++			}
++			suRespCh <- r.StatusCode
++			_, _ = io.Copy(io.Discard, r.Body)
++			_ = r.Body.Close()
++		}()
++		select {
++		case code := <-suRespCh:
++			t.Fatalf("stream-up returned HTTP %d before first data (Xray withholds 200)", code)
++		case <-time.After(200 * time.Millisecond):
++		}
++		// download GET returns 200 immediately (matches Xray).
++		dlCtx, dlCancel := context.WithCancel(context.Background())
++		t.Cleanup(dlCancel)
++		dlReq, _ := http.NewRequestWithContext(dlCtx, http.MethodGet, ts.http.URL+"/xh/su-no200", nil)
++		dlReq.Header.Set("Referer", ref)
++		dlResp, err := ts.http.Client().Do(dlReq)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if dlResp.StatusCode != http.StatusOK {
++			t.Fatalf("download GET status = %d, want 200", dlResp.StatusCode)
++		}
++		_ = dlResp.Body.Close()
++		dlCancel()
++		c := <-ts.handler.conns
++		_ = c.Close()
++		_ = suPW.Close()
++		select {
++		case code := <-suRespCh:
++			if code != http.StatusOK {
++				t.Fatalf("stream-up final status = %d, want 200", code)
++			}
++		case <-time.After(2 * time.Second):
++			t.Fatal("stream-up did not finish after close")
++		}
++	})
++}

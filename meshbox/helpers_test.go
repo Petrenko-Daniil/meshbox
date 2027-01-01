@@ -328,22 +328,25 @@ func (c *realityCamouflage) waitClosed(want int64, limit time.Duration) error {
 	}
 }
 
-func startRealityCamouflage(t *testing.T, sni string) (host string, port uint16) {
+func startRealityCamouflage(t *testing.T, snis ...string) (host string, port uint16) {
 	t.Helper()
-	camo := startRealityCamouflageServer(t, sni)
+	camo := startRealityCamouflageServer(t, snis...)
 	return camo.host, camo.port
 }
 
-func startRealityCamouflageServer(t *testing.T, sni string) *realityCamouflage {
+func startRealityCamouflageServer(t *testing.T, snis ...string) *realityCamouflage {
 	t.Helper()
+	if len(snis) == 0 {
+		t.Fatal("startRealityCamouflageServer requires at least one SNI")
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: sni},
-		DNSNames:     []string{sni},
+		Subject:      pkix.Name{CommonName: snis[0]},
+		DNSNames:     snis,
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
 	}

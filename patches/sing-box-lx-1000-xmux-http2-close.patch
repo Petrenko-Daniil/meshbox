@@ -1,0 +1,253 @@
+diff --git a/transport/v2rayxhttp/client.go b/transport/v2rayxhttp/client.go
+--- a/transport/v2rayxhttp/client.go
++++ b/transport/v2rayxhttp/client.go
+@@ -186,7 +186,7 @@
+ 		}
+ 		tlsDialer := tls.NewDialer(dialer, tlsConfig)
+ 		newConn = func() xmuxConn {
+-			return &http2XmuxConn{transport: newHTTP2Transport(tlsDialer, xmuxConfig.keepAlivePeriod)}
++			return newHTTP2XmuxConn(tlsDialer, xmuxConfig.keepAlivePeriod)
+ 		}
+ 	}
+ 	if logger != nil {
+diff --git a/transport/v2rayxhttp/http2.go b/transport/v2rayxhttp/http2.go
+--- a/transport/v2rayxhttp/http2.go
++++ b/transport/v2rayxhttp/http2.go
+@@ -22,6 +22,11 @@
+ 	// http2DefaultKeepAlivePeriod is Xray's net.ChromeH2KeepAlivePeriod — the h2
+ 	// health-check ping period when h_keep_alive_period is unset.
+ 	http2DefaultKeepAlivePeriod = 45 * time.Second
++	// http2RetireCloseGrace bounds how long a retired transport waits for
++	// golang.org/x/net/http2 to finish async stream teardown and become idle
++	// before closing remaining underlying connections directly.
++	http2RetireCloseGrace    = 200 * time.Millisecond
++	http2RetireCloseInterval = 10 * time.Millisecond
+ )
+ 
+ // http2ReadIdleTimeout maps xmux.h_keep_alive_period to http2.Transport: 0 is
+@@ -40,11 +45,28 @@
+ 
+ // newHTTP2Transport builds one pooled HTTP/2 transport over tlsDialer.
+ func newHTTP2Transport(tlsDialer tls.Dialer, keepAlivePeriod time.Duration) *http2.Transport {
++	return newHTTP2TransportWithTracker(tlsDialer, keepAlivePeriod, nil)
++}
++
++func newHTTP2TransportWithTracker(tlsDialer tls.Dialer, keepAlivePeriod time.Duration, track func(net.Conn) (net.Conn, error)) *http2.Transport {
+ 	return &http2.Transport{
+ 		IdleConnTimeout: http2IdleConnTimeout,
+ 		ReadIdleTimeout: http2ReadIdleTimeout(keepAlivePeriod),
+ 		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.STDConfig) (net.Conn, error) {
+-			return tlsDialer.DialTLSContext(ctx, M.ParseSocksaddr(addr))
++			conn, err := tlsDialer.DialTLSContext(ctx, M.ParseSocksaddr(addr))
++			if err != nil {
++				return nil, err
++			}
++			if track != nil {
++				return track(conn)
++			}
++			return conn, nil
+ 		},
+ 	}
+ }
++
++func newHTTP2XmuxConn(tlsDialer tls.Dialer, keepAlivePeriod time.Duration) *http2XmuxConn {
++	conn := &http2XmuxConn{}
++	conn.transport = newHTTP2TransportWithTracker(tlsDialer, keepAlivePeriod, conn.track)
++	return conn
++}
+diff --git a/transport/v2rayxhttp/xmux.go b/transport/v2rayxhttp/xmux.go
+--- a/transport/v2rayxhttp/xmux.go
++++ b/transport/v2rayxhttp/xmux.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	"errors"
++	"net"
+ 	"net/http"
+ 	"sync"
+ 	"sync/atomic"
+@@ -112,13 +113,104 @@
+ type http2XmuxConn struct {
+ 	transport *http2.Transport
+ 	closed    atomic.Bool
++	connsMu   sync.Mutex
++	conns     map[*trackedNetConn]struct{}
++}
++
++type trackedNetConn struct {
++	net.Conn
++	owner     *http2XmuxConn
++	closeOnce sync.Once
++	closeErr  error
++}
++
++func (tc *trackedNetConn) Upstream() any {
++	return tc.Conn
++}
++
++func (tc *trackedNetConn) Close() error {
++	tc.closeOnce.Do(func() {
++		tc.closeErr = tc.Conn.Close()
++		tc.owner.untrack(tc)
++	})
++	return tc.closeErr
++}
++
++func (c *http2XmuxConn) track(conn net.Conn) (net.Conn, error) {
++	c.connsMu.Lock()
++	defer c.connsMu.Unlock()
++	if c.closed.Load() {
++		_ = conn.Close()
++		return nil, net.ErrClosed
++	}
++	if c.conns == nil {
++		c.conns = make(map[*trackedNetConn]struct{})
++	}
++	tc := &trackedNetConn{Conn: conn, owner: c}
++	c.conns[tc] = struct{}{}
++	return tc, nil
++}
++
++func (c *http2XmuxConn) untrack(tc *trackedNetConn) {
++	c.connsMu.Lock()
++	delete(c.conns, tc)
++	c.connsMu.Unlock()
++}
++
++func (c *http2XmuxConn) hasOpenConns() bool {
++	c.connsMu.Lock()
++	n := len(c.conns)
++	c.connsMu.Unlock()
++	return n > 0
++}
++
++func (c *http2XmuxConn) snapshotConns() []*trackedNetConn {
++	c.connsMu.Lock()
++	defer c.connsMu.Unlock()
++	if len(c.conns) == 0 {
++		return nil
++	}
++	out := make([]*trackedNetConn, 0, len(c.conns))
++	for tc := range c.conns {
++		out = append(out, tc)
++	}
++	return out
+ }
+ 
+ func (c *http2XmuxConn) Close() {
++	c.connsMu.Lock()
+ 	if c.closed.Swap(true) {
++		c.connsMu.Unlock()
+ 		return
+ 	}
++	hasConns := len(c.conns) > 0
++	c.connsMu.Unlock()
++
+ 	c.transport.CloseIdleConnections()
++	if hasConns && c.hasOpenConns() {
++		go c.closeRemainingConns()
++	}
++}
++
++func (c *http2XmuxConn) closeRemainingConns() {
++	ticker := time.NewTicker(http2RetireCloseInterval)
++	defer ticker.Stop()
++	deadline := time.NewTimer(http2RetireCloseGrace)
++	defer deadline.Stop()
++	for c.hasOpenConns() {
++		c.transport.CloseIdleConnections()
++		if !c.hasOpenConns() {
++			return
++		}
++		select {
++		case <-deadline.C:
++			for _, tc := range c.snapshotConns() {
++				_ = tc.Close()
++			}
++			return
++		case <-ticker.C:
++		}
++	}
+ }
+ 
+ func (c *http2XmuxConn) IsClosed() bool {
+diff --git a/transport/v2rayxhttp/xmux_test.go b/transport/v2rayxhttp/xmux_test.go
+--- a/transport/v2rayxhttp/xmux_test.go
++++ b/transport/v2rayxhttp/xmux_test.go
+@@ -1,13 +1,19 @@
+ package v2rayxhttp
+ 
+ import (
++	"context"
++	"io"
+ 	"net/http"
++	"net/http/httptest"
+ 	"strings"
+ 	"sync"
+ 	"testing"
+ 	"time"
+ 
++	"github.com/sagernet/sing-box/common/tls"
++	"github.com/sagernet/sing-box/log"
+ 	"github.com/sagernet/sing-box/option"
++	N "github.com/sagernet/sing/common/network"
+ )
+ 
+ // SPECS/TASKS/059-XHTTP_XMUX
+@@ -379,3 +385,56 @@
+ 		}
+ 	}
+ }
++
++func TestHTTP2XmuxConnClosesAfterCancelledStream(t *testing.T) {
++	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusOK)
++		if f, ok := w.(http.Flusher); ok {
++			f.Flush()
++		}
++		<-r.Context().Done()
++	}))
++	srv.EnableHTTP2 = true
++	srv.StartTLS()
++	defer srv.Close()
++
++	tlsCfg, err := tls.NewClient(context.Background(), log.NewNOPFactory().Logger(), "", option.OutboundTLSOptions{
++		Enabled:  true,
++		Insecure: true,
++		ALPN:     []string{"h2"},
++	})
++	if err != nil {
++		t.Fatalf("tls.NewClient: %v", err)
++	}
++	conn := newHTTP2XmuxConn(tls.NewDialer(N.SystemDialer, tlsCfg), -1)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
++	if err != nil {
++		t.Fatalf("NewRequest: %v", err)
++	}
++	resp, err := conn.roundTripper().RoundTrip(req)
++	if err != nil {
++		t.Fatalf("RoundTrip: %v", err)
++	}
++	if !conn.hasOpenConns() {
++		_ = resp.Body.Close()
++		t.Fatal("expected tracked open HTTP/2 connection after RoundTrip")
++	}
++
++	// Cancel the request and immediately retire the connection without closing
++	// resp.Body first, reproducing the async stream teardown race where
++	// CloseIdleConnections alone skips the still-registered HTTP/2 stream.
++	cancel()
++	conn.Close()
++	_, _ = io.Copy(io.Discard, resp.Body)
++	_ = resp.Body.Close()
++
++	deadline := time.Now().Add(2 * time.Second)
++	for conn.hasOpenConns() {
++		if time.Now().After(deadline) {
++			t.Fatal("http2XmuxConn left underlying connection open after Close")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++}

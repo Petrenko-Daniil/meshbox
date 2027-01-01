@@ -1,0 +1,421 @@
+diff --git a/common/mux/router.go b/common/mux/router.go
+--- a/common/mux/router.go
++++ b/common/mux/router.go
+@@ -55,6 +55,9 @@
+ // Deprecated: Use RouteConnectionEx instead.
+ func (r *Router) RouteConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext) error {
+ 	if metadata.Destination == mux.Destination {
++		if err := N.ReportHandshakeSuccess(conn); err != nil {
++			return err
++		}
+ 		// TODO: check if WithContext is necessary
+ 		return r.service.NewConnection(adapter.WithContext(ctx, &metadata), conn, adapter.UpstreamMetadata(metadata))
+ 	} else {
+@@ -69,6 +72,10 @@
+ 
+ func (r *Router) RouteConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+ 	if metadata.Destination == mux.Destination {
++		if err := N.ReportHandshakeSuccess(conn); err != nil {
++			N.CloseOnHandshakeFailure(conn, onClose, err)
++			return
++		}
+ 		r.service.NewConnectionEx(adapter.WithContext(ctx, &metadata), conn, metadata.Source, metadata.Destination, onClose)
+ 		return
+ 	}
+diff --git a/transport/v2rayxhttp/server_session.go b/transport/v2rayxhttp/server_session.go
+--- a/transport/v2rayxhttp/server_session.go
++++ b/transport/v2rayxhttp/server_session.go
+@@ -14,6 +14,7 @@
+ 	"time"
+ 
+ 	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
+ )
+ 
+ // serverSession reassembles the upload of one XHTTP session. packet-up
+@@ -233,7 +234,8 @@
+ 	s.cond.Broadcast()
+ }
+ 
+-// isHandshakeDone reports whether handler.NewConnectionEx has returned.
++// isHandshakeDone reports whether the inbound finished its handshake (see
++// markHandshakeDone).
+ func (s *serverSession) isHandshakeDone() bool {
+ 	s.access.Lock()
+ 	done := s.handshakeDone
+@@ -241,8 +243,13 @@
+ 	return done
+ }
+ 
+-// markHandshakeDone records that handler.NewConnectionEx has returned
+-// (authenticated and routed, or rejected).
++// markHandshakeDone records that the inbound finished its handshake: either
++// handler.NewConnectionEx returned (authenticated and routed, or rejected),
++// the inbound reported handshake success via HandshakeSuccess(), or the
++// inbound wrote downstream while still inside NewConnectionEx. The latter two
++// signals let long-lived handlers (VLESS/VMess mux.cool / XUDP, sing-mux),
++// which only return when the whole mux session ends, leave the pre-handshake
++// state once authenticated.
+ func (s *serverSession) markHandshakeDone() {
+ 	s.access.Lock()
+ 	already := s.handshakeDone || s.closed
+@@ -298,6 +305,8 @@
+ 
+ func sessionErr(message string) error { return sessionError(message) }
+ 
++var _ N.HandshakeSuccess = (*serverConn)(nil)
++
+ // serverConn is the session as a net.Conn: reads come from the upload
+ // buffer, writes go to the download response.
+ type serverConn struct {
+@@ -310,6 +319,7 @@
+ 
+ 	writeAccess      sync.Mutex
+ 	writeClosed      bool
++	wroteDownstream  bool
+ 	controllerAccess sync.Mutex
+ 	finished         bool
+ 	done             chan struct{}
+@@ -337,6 +347,14 @@
+ 	return c.session.Read(b)
+ }
+ 
++// HandshakeSuccess implements N.HandshakeSuccess so long-running inbounds
++// (VLESS/VMess CommandMux / XUDP, sing-mux) leave the pre-handshake state as
++// soon as authentication succeeds, even before any downstream bytes are sent.
++func (c *serverConn) HandshakeSuccess() error {
++	c.session.markHandshakeDone()
++	return nil
++}
++
+ func (c *serverConn) Write(b []byte) (int, error) {
+ 	c.writeAccess.Lock()
+ 	defer c.writeAccess.Unlock()
+@@ -348,6 +366,13 @@
+ 		return n, err
+ 	}
+ 	c.flusher.Flush()
++	if !c.wroteDownstream {
++		// The inbound answered, so it authenticated the client: a handler
++		// that keeps running for the whole session (mux) must not be
++		// dropped by the pre-handshake janitor.
++		c.wroteDownstream = true
++		c.session.markHandshakeDone()
++	}
+ 	return n, nil
+ }
+ 
+diff --git a/transport/v2rayxhttp/server_handshake_test.go b/transport/v2rayxhttp/server_handshake_test.go
+--- /dev/null
++++ b/transport/v2rayxhttp/server_handshake_test.go
+@@ -0,0 +1,310 @@
++package v2rayxhttp
++
++// meshbox: the pre-handshake janitor must not drop a session whose inbound
++// handler stays inside NewConnectionEx for the session's life (VLESS/VMess
++// mux.cool / XUDP, sing-mux) once that handler has authenticated or answered
++// the client.
++
++import (
++	"context"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json/badoption"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// muxEchoHandler mimics a blocking mux inbound that answers every chunk without
++// returning from NewConnectionEx (marks handshake via Write).
++func muxEchoHandler(running chan<- struct{}) funcHandler {
++	return func(ctx context.Context, conn net.Conn) {
++		running <- struct{}{}
++		buffer := make([]byte, 64)
++		for {
++			n, err := conn.Read(buffer)
++			if n > 0 {
++				if _, werr := conn.Write(buffer[:n]); werr != nil {
++					return
++				}
++			}
++			if err != nil {
++				return
++			}
++		}
++	}
++}
++
++// muxHandshakeOnlyHandler mimics an authenticated VLESS/VMess/sing-mux inbound
++// that calls N.ReportHandshakeSuccess upon reading the auth header and stays
++// inside NewConnectionEx without writing downstream until later traffic arrives.
++func muxHandshakeOnlyHandler(running chan<- struct{}) funcHandler {
++	return func(ctx context.Context, conn net.Conn) {
++		running <- struct{}{}
++		header := make([]byte, 4)
++		if _, err := io.ReadFull(conn, header); err != nil {
++			return
++		}
++		if err := N.ReportHandshakeSuccess(conn); err != nil {
++			return
++		}
++		buffer := make([]byte, 64)
++		for {
++			n, err := conn.Read(buffer)
++			if n > 0 {
++				if _, werr := conn.Write(buffer[:n]); werr != nil {
++					return
++				}
++			}
++			if err != nil {
++				return
++			}
++		}
++	}
++}
++
++// silentHandler mimics an unauthenticated client stuck in the inbound
++// handshake: it reads and never authenticates or answers.
++func silentHandler(running chan<- struct{}) funcHandler {
++	return func(ctx context.Context, conn net.Conn) {
++		running <- struct{}{}
++		_, _ = io.Copy(io.Discard, conn)
++	}
++}
++
++func newHandshakeTestServer(t *testing.T, handler adapter.V2RayServerTransportHandler, timeout time.Duration) (*Server, *httptest.Server) {
++	t.Helper()
++	server, err := NewServer(context.Background(), nil, option.V2RayXHTTPOptions{
++		Path:                 "/xh",
++		ServerSessionTimeout: badoption.Duration(timeout),
++	}, nil, handler)
++	if err != nil {
++		t.Fatal(err)
++	}
++	server.janitorOnce.Do(func() { go server.janitor() })
++	ts := httptest.NewUnstartedServer(server)
++	ts.EnableHTTP2 = true
++	ts.StartTLS()
++	t.Cleanup(func() {
++		ts.Close()
++		_ = server.Close()
++	})
++	return server, ts
++}
++
++func handshakeRequest(t *testing.T, ctx context.Context, ts *httptest.Server, method, path string, body io.Reader) *http.Request {
++	t.Helper()
++	request, err := http.NewRequestWithContext(ctx, method, ts.URL+path, body)
++	if err != nil {
++		t.Fatal(err)
++	}
++	request.Header.Set("Referer", ts.URL+path+"?x_padding="+strings.Repeat("0", 200))
++	return request
++}
++
++func postPacket(t *testing.T, ts *httptest.Server, session string, seq int, payload string) {
++	t.Helper()
++	request := handshakeRequest(t, context.Background(), ts, http.MethodPost, "/xh/"+session+"/"+strconv.Itoa(seq), strings.NewReader(payload))
++	response, err := ts.Client().Do(request)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = response.Body.Close()
++	if response.StatusCode != http.StatusOK {
++		t.Fatalf("packet %d: status %d", seq, response.StatusCode)
++	}
++}
++
++func readEcho(t *testing.T, body io.Reader, want string) {
++	t.Helper()
++	got := make([]byte, len(want))
++	done := make(chan error, 1)
++	go func() {
++		_, err := io.ReadFull(body, got)
++		done <- err
++	}()
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("read echo %q: %v", want, err)
++		}
++		if string(got) != want {
++			t.Fatalf("echo = %q, want %q", got, want)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatalf("no echo %q", want)
++	}
++}
++
++func TestServerMuxSessionOutlivesPreHandshakeTimeout(t *testing.T) {
++	const timeout = 200 * time.Millisecond // pre-handshake timeout = min(timeout, 10s)
++
++	t.Run("packet-up-write", func(t *testing.T) {
++		running := make(chan struct{}, 1)
++		server, ts := newHandshakeTestServer(t, muxEchoHandler(running), timeout)
++		ctx, cancel := context.WithCancel(context.Background())
++		defer cancel()
++		response, err := ts.Client().Do(handshakeRequest(t, ctx, ts, http.MethodGet, "/xh/mux", nil))
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer response.Body.Close()
++		<-running
++		postPacket(t, ts, "mux", 0, "ping0")
++		readEcho(t, response.Body, "ping0")
++		time.Sleep(4 * timeout)
++		if n := server.SessionCount(); n != 1 {
++			t.Fatalf("established mux session dropped by the pre-handshake janitor (sessions=%d)", n)
++		}
++		postPacket(t, ts, "mux", 1, "ping1")
++		readEcho(t, response.Body, "ping1")
++	})
++
++	t.Run("stream-up-handshake-without-write", func(t *testing.T) {
++		running := make(chan struct{}, 1)
++		server, ts := newHandshakeTestServer(t, muxHandshakeOnlyHandler(running), timeout)
++		ctx, cancel := context.WithCancel(context.Background())
++		defer cancel()
++		dlResp, err := ts.Client().Do(handshakeRequest(t, ctx, ts, http.MethodGet, "/xh/muxsu", nil))
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer dlResp.Body.Close()
++		<-running
++
++		pr, pw := io.Pipe()
++		defer pw.Close()
++		upDone := make(chan struct{})
++		go func() {
++			defer close(upDone)
++			if r, uerr := ts.Client().Do(handshakeRequest(t, ctx, ts, http.MethodPost, "/xh/muxsu", pr)); uerr == nil {
++				_, _ = io.Copy(io.Discard, r.Body)
++				_ = r.Body.Close()
++			}
++		}()
++
++		// Send only the 4-byte auth header; handler calls ReportHandshakeSuccess
++		// and does not write anything downstream yet.
++		if _, err := pw.Write([]byte("AUTH")); err != nil {
++			t.Fatal(err)
++		}
++		time.Sleep(4 * timeout)
++		if n := server.SessionCount(); n != 1 {
++			t.Fatalf("authenticated idle mux session dropped by the pre-handshake janitor (sessions=%d)", n)
++		}
++		if _, err := pw.Write([]byte("ping1")); err != nil {
++			t.Fatal(err)
++		}
++		readEcho(t, dlResp.Body, "ping1")
++		cancel()
++		_ = pw.Close()
++		<-upDone
++	})
++
++	t.Run("stream-one-write", func(t *testing.T) {
++		running := make(chan struct{}, 1)
++		server, ts := newHandshakeTestServer(t, muxEchoHandler(running), timeout)
++		reader, writer := io.Pipe()
++		defer writer.Close()
++		ctx, cancel := context.WithCancel(context.Background())
++		defer cancel()
++		type result struct {
++			response *http.Response
++			err      error
++		}
++		results := make(chan result, 1)
++		request := handshakeRequest(t, ctx, ts, http.MethodPost, "/xh/", reader)
++		go func() {
++			response, err := ts.Client().Do(request)
++			results <- result{response, err}
++		}()
++		<-running
++		if _, err := writer.Write([]byte("ping0")); err != nil {
++			t.Fatal(err)
++		}
++		var response *http.Response
++		select {
++		case r := <-results:
++			if r.err != nil {
++				t.Fatal(r.err)
++			}
++			response = r.response
++		case <-time.After(5 * time.Second):
++			t.Fatal("no stream-one response")
++		}
++		defer response.Body.Close()
++		readEcho(t, response.Body, "ping0")
++		time.Sleep(4 * timeout)
++		if n := server.SessionCount(); n != 1 {
++			t.Fatalf("established mux session dropped by the pre-handshake janitor (sessions=%d)", n)
++		}
++		if _, err := writer.Write([]byte("ping1")); err != nil {
++			t.Fatal(err)
++		}
++		readEcho(t, response.Body, "ping1")
++	})
++
++	t.Run("stream-one-handshake-without-write", func(t *testing.T) {
++		running := make(chan struct{}, 1)
++		server, ts := newHandshakeTestServer(t, muxHandshakeOnlyHandler(running), timeout)
++		reader, writer := io.Pipe()
++		defer writer.Close()
++		ctx, cancel := context.WithCancel(context.Background())
++		defer cancel()
++		type result struct {
++			response *http.Response
++			err      error
++		}
++		results := make(chan result, 1)
++		request := handshakeRequest(t, ctx, ts, http.MethodPost, "/xh/", reader)
++		go func() {
++			response, err := ts.Client().Do(request)
++			results <- result{response, err}
++		}()
++		<-running
++		if _, err := writer.Write([]byte("AUTH")); err != nil {
++			t.Fatal(err)
++		}
++		time.Sleep(4 * timeout)
++		if n := server.SessionCount(); n != 1 {
++			t.Fatalf("authenticated idle stream-one mux session dropped (sessions=%d)", n)
++		}
++		if _, err := writer.Write([]byte("ping1")); err != nil {
++			t.Fatal(err)
++		}
++		var response *http.Response
++		select {
++		case r := <-results:
++			if r.err != nil {
++				t.Fatal(r.err)
++			}
++			response = r.response
++		case <-time.After(5 * time.Second):
++			t.Fatal("no stream-one response")
++		}
++		defer response.Body.Close()
++		readEcho(t, response.Body, "ping1")
++	})
++
++	t.Run("silent-handler-still-dropped", func(t *testing.T) {
++		running := make(chan struct{}, 1)
++		server, ts := newHandshakeTestServer(t, silentHandler(running), timeout)
++		ctx, cancel := context.WithCancel(context.Background())
++		defer cancel()
++		response, err := ts.Client().Do(handshakeRequest(t, ctx, ts, http.MethodGet, "/xh/silent", nil))
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer response.Body.Close()
++		<-running
++		postPacket(t, ts, "silent", 0, "hello")
++		waitFor(t, "unanswered pre-handshake session dropped", func() bool { return server.SessionCount() == 0 })
++	})
++}

@@ -1,0 +1,838 @@
+diff --git a/route/conn.go b/route/conn.go
+index e9045d7..58396b4 100644
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -156,21 +156,22 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
+ 		}
+ 		remoteConn = spoofConn
+ 	}
++	hc := newHalfCloseState(conn, remoteConn)
+ 	var done atomic.Bool
+-	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, onClose); closed {
++	if closed, _ := m.kickWriteHandshake(ctx, remoteConn, conn, false, true, &done, hc, onClose); closed {
+ 		return
+ 	}
+ 	waitPayload := !sniff.Skip(&metadata) && !E.IsTimeout(metadata.SniffError)
+-	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, &done, onClose)
++	closed, sourceEOF := m.kickWriteHandshake(ctx, conn, remoteConn, waitPayload, false, &done, hc, onClose)
+ 	if closed {
+ 		return
+ 	}
+ 	if sourceEOF {
+-		go m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, &done, onClose)
++		go m.finishConnectionCopy(ctx, conn, remoteConn, nil, false, &done, hc, onClose)
+ 	} else {
+-		go m.connectionCopy(ctx, conn, remoteConn, false, &done, onClose)
++		go m.connectionCopy(ctx, conn, remoteConn, false, &done, hc, onClose)
+ 	}
+-	go m.connectionCopy(ctx, remoteConn, conn, true, &done, onClose)
++	go m.connectionCopy(ctx, remoteConn, conn, true, &done, hc, onClose)
+ }
+ 
+ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dialer, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+@@ -309,13 +310,162 @@ func (m *ConnectionManager) deleteURLTestHistory(chain []adapter.Outbound, err e
+ 	}
+ }
+ 
+-func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+-	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
+-	m.finishConnectionCopy(ctx, source, destination, err, direction, done, onClose)
++const defaultHalfCloseTimeout = 5 * time.Minute
++
++var halfCloseTimeout atomic.Int64
++
++func init() {
++	halfCloseTimeout.Store(int64(defaultHalfCloseTimeout))
++}
++
++// SetHalfCloseTimeout overrides the inactivity limit for half-closed TCP
++// connections and returns the previous limit. Intended for tests.
++func SetHalfCloseTimeout(timeout time.Duration) time.Duration {
++	return time.Duration(halfCloseTimeout.Swap(int64(timeout)))
++}
++
++func getHalfCloseTimeout() time.Duration {
++	return time.Duration(halfCloseTimeout.Load())
++}
++
++type closeWatcher interface {
++	WatchClose(fn func()) (stop func() bool)
++}
++
++// halfCloseState bounds how long a TCP relay may stay half-closed without
++// forward progress on the remaining direction, and ensures external closes of
++// the inbound side (such as KillSessions) wake a half-closed download copy.
++type halfCloseState struct {
++	conn           net.Conn
++	remoteConn     net.Conn
++	epoch          time.Time
++	armed          atomic.Bool
++	lastActivityNs atomic.Int64
++
++	mu        sync.Mutex
++	timeout   time.Duration
++	timer     *time.Timer
++	stopWatch func() bool
++	closed    bool
++}
++
++func newHalfCloseState(conn, remoteConn net.Conn) *halfCloseState {
++	return &halfCloseState{
++		conn:       conn,
++		remoteConn: remoteConn,
++		epoch:      time.Now(),
++	}
++}
++
++func (s *halfCloseState) nowNs() int64 {
++	return max(int64(time.Since(s.epoch)), 0)
+ }
+ 
+-func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, err error, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
++func (s *halfCloseState) noteActivity(int64) {
++	if s.armed.Load() {
++		s.lastActivityNs.Store(s.nowNs())
++	}
++}
++
++func (s *halfCloseState) arm() {
++	timeout := getHalfCloseTimeout()
++	if timeout <= 0 {
++		s.mu.Lock()
++		alreadyClosed := s.closed
++		s.mu.Unlock()
++		if !alreadyClosed {
++			s.forceClose()
++		}
++		return
++	}
++	s.lastActivityNs.Store(s.nowNs())
++	s.armed.Store(true)
++
++	var watcher closeWatcher
++	if w, ok := common.Cast[closeWatcher](s.conn); ok {
++		watcher = w
++	}
++
++	s.mu.Lock()
++	if s.closed || s.timer != nil {
++		s.mu.Unlock()
++		return
++	}
++	s.timeout = timeout
++	s.timer = time.AfterFunc(timeout, s.onTimer)
++	s.mu.Unlock()
++
++	if watcher != nil {
++		stop := watcher.WatchClose(s.forceClose)
++		s.mu.Lock()
++		if s.closed {
++			s.mu.Unlock()
++			stop()
++			return
++		}
++		s.stopWatch = stop
++		s.mu.Unlock()
++	}
++}
++
++func (s *halfCloseState) onTimer() {
++	s.mu.Lock()
++	if s.closed {
++		s.mu.Unlock()
++		return
++	}
++	elapsed := time.Duration(max(s.nowNs()-s.lastActivityNs.Load(), 0))
++	if elapsed < s.timeout {
++		s.timer.Reset(s.timeout - elapsed)
++		s.mu.Unlock()
++		return
++	}
++	s.closed = true
++	s.timer = nil
++	stopWatch := s.stopWatch
++	s.stopWatch = nil
++	s.mu.Unlock()
++	if stopWatch != nil {
++		stopWatch()
++	}
++	common.Close(s.conn, s.remoteConn)
++}
++
++func (s *halfCloseState) forceClose() {
++	s.stop()
++	common.Close(s.conn, s.remoteConn)
++}
++
++func (s *halfCloseState) stop() {
++	s.mu.Lock()
++	if s.closed {
++		s.mu.Unlock()
++		return
++	}
++	s.closed = true
++	timer := s.timer
++	s.timer = nil
++	stopWatch := s.stopWatch
++	s.stopWatch = nil
++	s.mu.Unlock()
++	if timer != nil {
++		timer.Stop()
++	}
++	if stopWatch != nil {
++		stopWatch()
++	}
++}
++
++func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, hc *halfCloseState, onClose N.CloseHandlerFunc) {
++	counterDst := bufio.NewCounterConn(destination, nil, []N.CountFunc{hc.noteActivity})
++	_, err := bufio.CopyWithIncreateBuffer(counterDst, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
++	m.finishConnectionCopy(ctx, source, destination, err, direction, done, hc, onClose)
++}
++
++func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net.Conn, destination net.Conn, err error, direction bool, done *atomic.Bool, hc *halfCloseState, onClose N.CloseHandlerFunc) {
++	halfClosed := false
+ 	if err != nil {
++		hc.stop()
+ 		common.Close(source, destination)
+ 	} else {
+ 		destinationWriter, _ := N.UnwrapCountWriter(destination, nil)
+@@ -324,17 +474,24 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
+ 		if isDuplex {
+ 			err = duplexDst.CloseWrite()
+ 			if err != nil {
++				hc.stop()
+ 				common.Close(source, destination)
++			} else {
++				halfClosed = true
+ 			}
+ 		} else {
++			hc.stop()
+ 			destination.Close()
+ 		}
+ 	}
+ 	if done.Swap(true) {
++		hc.stop()
+ 		if onClose != nil {
+ 			onClose(err)
+ 		}
+ 		common.Close(source, destination)
++	} else if halfClosed {
++		hc.arm()
+ 	}
+ 	if !direction {
+ 		if err == nil {
+@@ -355,7 +512,7 @@ func (m *ConnectionManager) finishConnectionCopy(ctx context.Context, source net
+ 	}
+ }
+ 
+-func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) (bool, bool) {
++func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.Conn, destination net.Conn, waitPayload bool, direction bool, done *atomic.Bool, hc *halfCloseState, onClose N.CloseHandlerFunc) (bool, bool) {
+ 	if !N.NeedHandshakeForWrite(destination) {
+ 		return false, false
+ 	}
+@@ -411,6 +568,7 @@ func (m *ConnectionManager) kickWriteHandshake(ctx context.Context, source net.C
+ 		}
+ 	}
+ 	if !done.Swap(true) {
++		hc.stop()
+ 		if onClose != nil {
+ 			onClose(err)
+ 		}
+diff --git a/route/conn_halfclose_timeout_lx_test.go b/route/conn_halfclose_timeout_lx_test.go
+new file mode 100644
+index 0000000..9dbcd7a
+--- /dev/null
++++ b/route/conn_halfclose_timeout_lx_test.go
+@@ -0,0 +1,591 @@
++package route
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing/common/buf"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++type watchablePipeConn struct {
++	net.Conn
++	mu       sync.Mutex
++	closed   bool
++	onClosed func()
++	stopped  atomic.Int32
++}
++
++func (c *watchablePipeConn) WatchClose(fn func()) func() bool {
++	c.mu.Lock()
++	if c.closed {
++		c.mu.Unlock()
++		fn()
++		return func() bool { return false }
++	}
++	c.onClosed = fn
++	c.mu.Unlock()
++	return func() bool {
++		c.stopped.Add(1)
++		c.mu.Lock()
++		had := c.onClosed != nil
++		c.onClosed = nil
++		c.mu.Unlock()
++		return had
++	}
++}
++
++func (c *watchablePipeConn) Close() error {
++	c.mu.Lock()
++	already := c.closed
++	c.closed = true
++	fn := c.onClosed
++	c.onClosed = nil
++	c.mu.Unlock()
++	err := c.Conn.Close()
++	if !already && fn != nil {
++		fn()
++	}
++	return err
++}
++
++func TestHalfCloseDefaultTimeoutIsGenerous(t *testing.T) {
++	if got := getHalfCloseTimeout(); got != 5*time.Minute {
++		t.Fatalf("default halfCloseTimeout = %v, want 5m", got)
++	}
++}
++
++func TestHalfCloseStateTimeoutAndActivityReset(t *testing.T) {
++	prev := SetHalfCloseTimeout(200 * time.Millisecond)
++	t.Cleanup(func() { SetHalfCloseTimeout(prev) })
++
++	c1, c1Peer := net.Pipe()
++	c2, c2Peer := net.Pipe()
++	defer c1Peer.Close()
++	defer c2Peer.Close()
++
++	hc := newHalfCloseState(c1, c2)
++	hc.arm()
++
++	// Activity keeps the connection alive past a single timeout interval.
++	for range 3 {
++		time.Sleep(90 * time.Millisecond)
++		hc.noteActivity(1)
++	}
++	readDone := make(chan error, 1)
++	go func() {
++		buf := make([]byte, 1)
++		_, err := c2.Read(buf)
++		readDone <- err
++	}()
++	if _, err := c2Peer.Write([]byte("x")); err != nil {
++		t.Fatalf("conn closed prematurely despite activity: %v", err)
++	}
++	if err := <-readDone; err != nil {
++		t.Fatalf("read active byte: %v", err)
++	}
++
++	// Silence triggers teardown within the timeout.
++	done := make(chan error, 1)
++	go func() {
++		buf := make([]byte, 1)
++		_, err := c2.Read(buf)
++		done <- err
++	}()
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("expected read error on half-close timeout")
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("halfCloseState did not close silent connection within timeout")
++	}
++}
++
++func TestHalfCloseStateWatchClosePropagates(t *testing.T) {
++	prev := SetHalfCloseTimeout(10 * time.Second)
++	t.Cleanup(func() { SetHalfCloseTimeout(prev) })
++
++	c1, c1Peer := net.Pipe()
++	c2, c2Peer := net.Pipe()
++	defer c1Peer.Close()
++	defer c2Peer.Close()
++
++	wc := &watchablePipeConn{Conn: c1}
++	hc := newHalfCloseState(wc, c2)
++	hc.arm()
++
++	done := make(chan error, 1)
++	go func() {
++		_, err := c2.Read(make([]byte, 1))
++		done <- err
++	}()
++
++	_ = wc.Close()
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("expected read error when inbound side closed")
++		}
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("WatchClose did not close remoteConn immediately")
++	}
++}
++
++func newLoopbackTCPPair(t *testing.T) (a, b *net.TCPConn) {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++
++	accepted := make(chan *net.TCPConn, 1)
++	go func() {
++		c, err := ln.Accept()
++		if err == nil {
++			accepted <- c.(*net.TCPConn)
++		}
++	}()
++	rawA, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	a = rawA.(*net.TCPConn)
++	b = <-accepted
++	t.Cleanup(func() {
++		_ = a.Close()
++		_ = b.Close()
++	})
++	return a, b
++}
++
++type funcDialer func(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error)
++
++func (f funcDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	return f(ctx, network, destination)
++}
++
++func (f funcDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
++	return nil, errors.New("unsupported")
++}
++
++func TestConnectionManagerPlainTCPSpliceHalfCloseActivityAndTimeout(t *testing.T) {
++	prev := SetHalfCloseTimeout(150 * time.Millisecond)
++	t.Cleanup(func() { SetHalfCloseTimeout(prev) })
++
++	cm := NewConnectionManager(context.Background(), logger.NOP())
++
++	// Case 1: Active one-way transfer over plain TCP (splice path) longer than halfCloseTimeout.
++	t.Run("active-transfer-survives-timeout", func(t *testing.T) {
++		clientEnd, inboundConn := newLoopbackTCPPair(t)
++		outboundConn, targetEnd := newLoopbackTCPPair(t)
++
++		var onCloseCount atomic.Int32
++		closedCh := make(chan struct{})
++		cm.NewConnection(context.Background(), funcDialer(func(context.Context, string, M.Socksaddr) (net.Conn, error) {
++			return outboundConn, nil
++		}), inboundConn, adapter.InboundContext{}, func(error) {
++			if onCloseCount.Add(1) == 1 {
++				close(closedCh)
++			}
++		})
++
++		if _, err := clientEnd.Write([]byte("req")); err != nil {
++			t.Fatal(err)
++		}
++		if err := clientEnd.CloseWrite(); err != nil {
++			t.Fatal(err)
++		}
++
++		_ = targetEnd.SetReadDeadline(time.Now().Add(2 * time.Second))
++		req, err := io.ReadAll(targetEnd)
++		if err != nil {
++			t.Fatalf("target ReadAll: %v", err)
++		}
++		if string(req) != "req" {
++			t.Fatalf("target got %q, want req", req)
++		}
++
++		// Stream chunks every 50ms for 450ms (3x the 150ms half-close timeout).
++		var want bytes.Buffer
++		for i := range 9 {
++			time.Sleep(50 * time.Millisecond)
++			chunk := fmt.Sprintf("chunk-%02d;", i)
++			want.WriteString(chunk)
++			if _, err := targetEnd.Write([]byte(chunk)); err != nil {
++				t.Fatalf("target write chunk %d failed prematurely: %v", i, err)
++			}
++		}
++		_ = targetEnd.CloseWrite()
++
++		_ = clientEnd.SetReadDeadline(time.Now().Add(2 * time.Second))
++		got, err := io.ReadAll(clientEnd)
++		if err != nil {
++			t.Fatalf("client ReadAll: %v", err)
++		}
++		if !bytes.Equal(got, want.Bytes()) {
++			t.Fatalf("client got %q, want %q", got, want.String())
++		}
++
++		select {
++		case <-closedCh:
++		case <-time.After(2 * time.Second):
++			t.Fatal("onClose not called after clean half-close completion")
++		}
++		if c := onCloseCount.Load(); c != 1 {
++			t.Fatalf("onClose called %d times, want 1", c)
++		}
++	})
++
++	// Case 2: Silent half-closed plain TCP relay is torn down at timeout with single onClose.
++	t.Run("silent-halfclose-times-out", func(t *testing.T) {
++		clientEnd, inboundConn := newLoopbackTCPPair(t)
++		outboundConn, targetEnd := newLoopbackTCPPair(t)
++
++		var onCloseCount atomic.Int32
++		closedCh := make(chan struct{})
++		cm.NewConnection(context.Background(), funcDialer(func(context.Context, string, M.Socksaddr) (net.Conn, error) {
++			return outboundConn, nil
++		}), inboundConn, adapter.InboundContext{}, func(error) {
++			if onCloseCount.Add(1) == 1 {
++				close(closedCh)
++			}
++		})
++
++		if _, err := clientEnd.Write([]byte("ping")); err != nil {
++			t.Fatal(err)
++		}
++		if err := clientEnd.CloseWrite(); err != nil {
++			t.Fatal(err)
++		}
++		_ = targetEnd.SetReadDeadline(time.Now().Add(2 * time.Second))
++		if _, err := io.ReadAll(targetEnd); err != nil {
++			t.Fatalf("target ReadAll: %v", err)
++		}
++
++		select {
++		case <-closedCh:
++		case <-time.After(2 * time.Second):
++			t.Fatal("silent plain TCP half-close did not time out")
++		}
++		time.Sleep(50 * time.Millisecond)
++		if c := onCloseCount.Load(); c != 1 {
++			t.Fatalf("onClose called %d times, want 1", c)
++		}
++	})
++}
++
++type earlyHandshakeVectorisedConn struct {
++	*net.TCPConn
++	handshakeDone atomic.Bool
++	written       atomic.Int64
++	vectorWrites  atomic.Int32
++}
++
++func (c *earlyHandshakeVectorisedConn) NeedHandshakeForWrite() bool {
++	return !c.handshakeDone.Load()
++}
++
++func (c *earlyHandshakeVectorisedConn) Write(p []byte) (int, error) {
++	c.handshakeDone.Store(true)
++	n, err := c.TCPConn.Write(p)
++	c.written.Add(int64(n))
++	return n, err
++}
++
++func (c *earlyHandshakeVectorisedConn) WriteVectorised(buffers []*buf.Buffer) error {
++	c.vectorWrites.Add(1)
++	defer buf.ReleaseMulti(buffers)
++	for _, b := range buffers {
++		if b.IsEmpty() {
++			continue
++		}
++		n, err := c.TCPConn.Write(b.Bytes())
++		c.written.Add(int64(n))
++		if err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func (c *earlyHandshakeVectorisedConn) CloseWrite() error {
++	return c.TCPConn.CloseWrite()
++}
++
++func (c *earlyHandshakeVectorisedConn) WriterReplaceable() bool {
++	return c.handshakeDone.Load()
++}
++
++func (c *earlyHandshakeVectorisedConn) Upstream() any {
++	return c.TCPConn
++}
++
++func TestConnectionManagerVectorisedAndEarlyHandshakeHalfClose(t *testing.T) {
++	prev := SetHalfCloseTimeout(150 * time.Millisecond)
++	t.Cleanup(func() { SetHalfCloseTimeout(prev) })
++
++	cm := NewConnectionManager(context.Background(), logger.NOP())
++
++	// Case 1: Early-handshake outbound with WatchClose inbound ensures WatchClose
++	// propagates after kickWriteHandshake and cleanup runs once without leaks.
++	t.Run("watchclose-after-early-handshake", func(t *testing.T) {
++		inClient, inServer := net.Pipe()
++		defer inClient.Close()
++		wcInbound := &watchablePipeConn{Conn: inServer}
++
++		outRemote, targetEnd := newLoopbackTCPPair(t)
++		earlyOut := &earlyHandshakeVectorisedConn{TCPConn: outRemote}
++
++		var onCloseCount atomic.Int32
++		closedCh := make(chan struct{})
++		cm.NewConnection(context.Background(), funcDialer(func(context.Context, string, M.Socksaddr) (net.Conn, error) {
++			return earlyOut, nil
++		}), wcInbound, adapter.InboundContext{SniffError: errors.New("skip")}, func(error) {
++			if onCloseCount.Add(1) == 1 {
++				close(closedCh)
++			}
++		})
++
++		if _, err := inClient.Write([]byte("early-req")); err != nil {
++			t.Fatal(err)
++		}
++		if err := inClient.Close(); err != nil {
++			t.Fatal(err)
++		}
++		select {
++		case <-closedCh:
++		case <-time.After(2 * time.Second):
++			t.Fatal("WatchClose did not close connection")
++		}
++		_ = targetEnd.Close()
++		time.Sleep(30 * time.Millisecond)
++		if c := onCloseCount.Load(); c != 1 {
++			t.Fatalf("onClose called %d times, want 1", c)
++		}
++	})
++
++	// Case 2: Early-handshake outbound where payload arrives after ReadPayloadTimeout,
++	// triggering ErrHandshakeCompleted + refreshUnwrap during copy before half-close.
++	t.Run("early-handshake-refresh-unwrap-activity", func(t *testing.T) {
++		inClient, inServer := newLoopbackTCPPair(t)
++		outRemote, targetEnd := newLoopbackTCPPair(t)
++		earlyOut := &earlyHandshakeVectorisedConn{TCPConn: outRemote}
++
++		var onCloseCount atomic.Int32
++		closedCh := make(chan struct{})
++		cm.NewConnection(context.Background(), funcDialer(func(context.Context, string, M.Socksaddr) (net.Conn, error) {
++			return earlyOut, nil
++		}), inServer, adapter.InboundContext{}, func(error) {
++			if onCloseCount.Add(1) == 1 {
++				close(closedCh)
++			}
++		})
++
++		// Wait past ReadPayloadTimeout (300ms) so handshake completes inside connectionCopy.
++		time.Sleep(360 * time.Millisecond)
++		if _, err := inClient.Write([]byte("delayed-payload")); err != nil {
++			t.Fatal(err)
++		}
++		if err := inClient.CloseWrite(); err != nil {
++			t.Fatal(err)
++		}
++
++		_ = targetEnd.SetReadDeadline(time.Now().Add(2 * time.Second))
++		req, err := io.ReadAll(targetEnd)
++		if err != nil {
++			t.Fatalf("target ReadAll: %v", err)
++		}
++		if string(req) != "delayed-payload" {
++			t.Fatalf("target got %q, want delayed-payload", req)
++		}
++
++		// Target replies slowly across 3 * halfCloseTimeout.
++		for i := range 6 {
++			time.Sleep(60 * time.Millisecond)
++			if _, err := fmt.Fprintf(targetEnd, "d%d;", i); err != nil {
++				t.Fatalf("target write %d failed: %v", i, err)
++			}
++		}
++		_ = targetEnd.CloseWrite()
++
++		_ = inClient.SetReadDeadline(time.Now().Add(2 * time.Second))
++		got, err := io.ReadAll(inClient)
++		if err != nil {
++			t.Fatalf("client ReadAll: %v", err)
++		}
++		if string(got) != "d0;d1;d2;d3;d4;d5;" {
++			t.Fatalf("got %q, want d0;d1;d2;d3;d4;d5;", got)
++		}
++		select {
++		case <-closedCh:
++		case <-time.After(2 * time.Second):
++			t.Fatal("onClose not called")
++		}
++		if c := onCloseCount.Load(); c != 1 {
++			t.Fatalf("onClose called %d times, want 1", c)
++		}
++	})
++}
++
++type pipeDuplexConn struct {
++	net.Conn
++	closeWriteFn func() error
++	vectorWrites *atomic.Int32
++}
++
++func (c *pipeDuplexConn) CloseWrite() error {
++	return c.closeWriteFn()
++}
++
++func (c *pipeDuplexConn) WriteVectorised(buffers []*buf.Buffer) error {
++	if c.vectorWrites != nil {
++		c.vectorWrites.Add(1)
++	}
++	defer buf.ReleaseMulti(buffers)
++	for _, b := range buffers {
++		if b.IsEmpty() {
++			continue
++		}
++		if _, err := c.Conn.Write(b.Bytes()); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func TestConnectionManagerKickWriteHandshakeEarlyEOFAndVectorisedActivity(t *testing.T) {
++	prev := SetHalfCloseTimeout(150 * time.Millisecond)
++	t.Cleanup(func() { SetHalfCloseTimeout(prev) })
++
++	cm := NewConnectionManager(context.Background(), logger.NOP())
++
++	// Case 1: Empty upload early EOF through kickWriteHandshake.
++	t.Run("empty-early-eof", func(t *testing.T) {
++		inClient, inServer := newLoopbackTCPPair(t)
++		outRemote, targetEnd := newLoopbackTCPPair(t)
++		earlyOut := &earlyHandshakeVectorisedConn{TCPConn: outRemote}
++
++		var onCloseCount atomic.Int32
++		closedCh := make(chan struct{})
++		cm.NewConnection(context.Background(), funcDialer(func(context.Context, string, M.Socksaddr) (net.Conn, error) {
++			return earlyOut, nil
++		}), inServer, adapter.InboundContext{}, func(error) {
++			if onCloseCount.Add(1) == 1 {
++				close(closedCh)
++			}
++		})
++
++		if err := inClient.CloseWrite(); err != nil {
++			t.Fatal(err)
++		}
++		_ = targetEnd.SetReadDeadline(time.Now().Add(2 * time.Second))
++		req, err := io.ReadAll(targetEnd)
++		if err != nil {
++			t.Fatalf("target ReadAll: %v", err)
++		}
++		if len(req) != 0 {
++			t.Fatalf("got %q, want empty", req)
++		}
++
++		// Reply slowly past halfCloseTimeout (4 * 60ms = 240ms > 150ms).
++		for i := range 4 {
++			time.Sleep(60 * time.Millisecond)
++			if _, err := fmt.Fprintf(targetEnd, "r%d;", i); err != nil {
++				t.Fatalf("target write %d: %v", i, err)
++			}
++		}
++		_ = targetEnd.CloseWrite()
++
++		_ = inClient.SetReadDeadline(time.Now().Add(2 * time.Second))
++		got, err := io.ReadAll(inClient)
++		if err != nil {
++			t.Fatalf("client ReadAll: %v", err)
++		}
++		if string(got) != "r0;r1;r2;r3;" {
++			t.Fatalf("got %q, want r0;r1;r2;r3;", got)
++		}
++		select {
++		case <-closedCh:
++		case <-time.After(2 * time.Second):
++			t.Fatal("onClose not called")
++		}
++		if c := onCloseCount.Load(); c != 1 {
++			t.Fatalf("onClose called %d times, want 1", c)
++		}
++	})
++
++	// Case 2: Non-syscall VectorisedWriter download > 512KB stays alive across multiple timeouts.
++	t.Run("vectorised-active-transfer", func(t *testing.T) {
++		inClient, inServer := newLoopbackTCPPair(t)
++		outRemote, targetEnd := newLoopbackTCPPair(t)
++
++		var vecCount atomic.Int32
++		dstConn := &pipeDuplexConn{
++			Conn:         inServer,
++			closeWriteFn: inServer.CloseWrite,
++			vectorWrites: &vecCount,
++		}
++
++		var onCloseCount atomic.Int32
++		closedCh := make(chan struct{})
++		cm.NewConnection(context.Background(), funcDialer(func(context.Context, string, M.Socksaddr) (net.Conn, error) {
++			return outRemote, nil
++		}), dstConn, adapter.InboundContext{}, func(error) {
++			if onCloseCount.Add(1) == 1 {
++				close(closedCh)
++			}
++		})
++
++		if err := inClient.CloseWrite(); err != nil {
++			t.Fatal(err)
++		}
++		_ = targetEnd.SetReadDeadline(time.Now().Add(2 * time.Second))
++		if _, err := io.ReadAll(targetEnd); err != nil {
++			t.Fatal(err)
++		}
++
++		// Write 600KB across 6 paced writes (60ms apart = 360ms > 150ms timeout).
++		chunk := bytes.Repeat([]byte("V"), 100*1024)
++		go func() {
++			for range 6 {
++				time.Sleep(60 * time.Millisecond)
++				if _, err := targetEnd.Write(chunk); err != nil {
++					return
++				}
++			}
++			_ = targetEnd.CloseWrite()
++		}()
++
++		_ = inClient.SetReadDeadline(time.Now().Add(3 * time.Second))
++		got, err := io.ReadAll(inClient)
++		if err != nil {
++			t.Fatalf("client ReadAll: %v", err)
++		}
++		if len(got) != 6*100*1024 {
++			t.Fatalf("got %d bytes, want %d", len(got), 6*100*1024)
++		}
++		select {
++		case <-closedCh:
++		case <-time.After(2 * time.Second):
++			t.Fatal("onClose not called")
++		}
++		if c := onCloseCount.Load(); c != 1 {
++			t.Fatalf("onClose called %d times, want 1", c)
++		}
++		if vecCount.Load() == 0 {
++			t.Fatal("expected WriteVectorised path to be used")
++		}
++	})
++}

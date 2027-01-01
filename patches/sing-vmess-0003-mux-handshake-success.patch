@@ -1,0 +1,26 @@
+diff --git a/service.go b/service.go
+--- a/service.go
++++ b/service.go
+@@ -365,6 +365,9 @@
+ 	case CommandUDP:
+ 		s.handler.NewPacketConnectionEx(ctx, &serverPacketConn{rawConn, destination}, source, destination, onClose)
+ 	case CommandMux:
++		if err := N.ReportHandshakeSuccess(conn); err != nil {
++			return err
++		}
+ 		return HandleMuxConnection(ctx, &serverConn{rawConn}, source, s.handler)
+ 	default:
+ 		return E.New("unknown command: ", command)
+diff --git a/vless/service.go b/vless/service.go
+--- a/vless/service.go
++++ b/vless/service.go
+@@ -90,6 +90,9 @@
+ 		s.handler.NewConnectionEx(ctx, conn, source, request.Destination, onClose)
+ 		return nil
+ 	case vmess.CommandMux:
++		if err := N.ReportHandshakeSuccess(conn); err != nil {
++			return err
++		}
+ 		return vmess.HandleMuxConnection(ctx, conn, source, s.handler)
+ 	default:
+ 		return E.New("unknown command: ", request.Command)

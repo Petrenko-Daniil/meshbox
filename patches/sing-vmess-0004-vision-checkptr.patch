@@ -1,0 +1,271 @@
+diff --git a/vless/vision.go b/vless/vision.go
+--- a/vless/vision.go
++++ b/vless/vision.go
+@@ -84,14 +84,22 @@
+ 	if !loaded {
+ 		return nil, E.New("vision: not a valid supported TLS connection: ", reflect.TypeOf(tlsConn))
+ 	}
+-	input, _ := reflectType.FieldByName("input")
+-	rawInput, _ := reflectType.FieldByName("rawInput")
++	tlsValue, found := findReflectStruct(tlsConn, reflectType, reflectPointer)
++	if !found {
++		return nil, E.New("vision: failed to locate TLS struct: ", reflectType)
++	}
++	inputField := tlsValue.FieldByName("input")
++	rawInputField := tlsValue.FieldByName("rawInput")
++	if !inputField.IsValid() || inputField.Type() != reflect.TypeOf(bytes.Reader{}) ||
++		!rawInputField.IsValid() || rawInputField.Type() != reflect.TypeOf(bytes.Buffer{}) {
++		return nil, E.New("vision: unsupported TLS struct layout: ", reflectType)
++	}
+ 	return &VisionConn{
+ 		Conn:     conn,
+ 		reader:   bufio.NewChunkReader(conn, xrayChunkSize),
+ 		writer:   bufio.NewVectorisedWriter(conn),
+-		input:    (*bytes.Reader)(unsafe.Pointer(reflectPointer + input.Offset)),
+-		rawInput: (*bytes.Buffer)(unsafe.Pointer(reflectPointer + rawInput.Offset)),
++		input:    (*bytes.Reader)(inputField.Addr().UnsafePointer()),
++		rawInput: (*bytes.Buffer)(rawInputField.Addr().UnsafePointer()),
+ 		netConn:  netConn,
+ 		logger:   logger,
+ 
+@@ -106,6 +114,90 @@
+ 	}, nil
+ }
+ 
++type reflectVisitKey struct {
++	ptr uintptr
++	typ reflect.Type
++}
++
++// findReflectStruct locates the live struct value matching (reflectType,
++// reflectPointer) along the N.CastReader upstream chain and anonymous embedded
++// fields of tlsConn. Obtaining field addresses through reflect.Value avoids
++// converting reflectPointer (uintptr) back to unsafe.Pointer, which trips Go's
++// -d=checkptr check under -race while keeping tlsRegistry's signature intact
++// for go:linkname callers.
++func findReflectStruct(tlsConn net.Conn, reflectType reflect.Type, reflectPointer uintptr) (reflect.Value, bool) {
++	if reflectType == nil || reflectPointer == 0 {
++		return reflect.Value{}, false
++	}
++	seen := make(map[reflectVisitKey]struct{})
++	var walk func(v reflect.Value) (reflect.Value, bool)
++	walk = func(v reflect.Value) (reflect.Value, bool) {
++		if !v.IsValid() {
++			return reflect.Value{}, false
++		}
++		for v.Kind() == reflect.Interface {
++			if v.IsNil() {
++				return reflect.Value{}, false
++			}
++			v = v.Elem()
++		}
++		if v.Kind() != reflect.Pointer || v.IsNil() {
++			return reflect.Value{}, false
++		}
++		elem := v.Elem()
++		ptr := v.Pointer()
++		if ptr == reflectPointer && elem.Type() == reflectType {
++			return elem, true
++		}
++		key := reflectVisitKey{ptr: ptr, typ: elem.Type()}
++		if _, visited := seen[key]; visited {
++			return reflect.Value{}, false
++		}
++		seen[key] = struct{}{}
++		if elem.Kind() == reflect.Struct {
++			elemType := elem.Type()
++			for i := 0; i < elem.NumField(); i++ {
++				if !elemType.Field(i).Anonymous {
++					continue
++				}
++				field := elem.Field(i)
++				if field.Kind() == reflect.Struct && field.CanAddr() {
++					if found, ok := walk(field.Addr()); ok {
++						return found, true
++					}
++					continue
++				}
++				if found, ok := walk(field); ok {
++					return found, true
++				}
++			}
++		}
++		return reflect.Value{}, false
++	}
++
++	var cur any = tlsConn
++	for cur != nil {
++		if found, ok := walk(reflect.ValueOf(cur)); ok {
++			return found, true
++		}
++		reader, ok := cur.(io.Reader)
++		if !ok {
++			break
++		}
++		if u, ok := reader.(N.ReaderWithUpstream); !ok || !u.ReaderReplaceable() {
++			break
++		}
++		if u, ok := reader.(N.WithUpstreamReader); ok {
++			cur = u.UpstreamReader()
++		} else if u, ok := reader.(common.WithUpstream); ok {
++			cur = u.Upstream()
++		} else {
++			break
++		}
++	}
++	return reflect.Value{}, false
++}
++
+ func (c *VisionConn) Read(p []byte) (n int, err error) {
+ 	for {
+ 		n = 0
+diff --git a/vless/vision_checkptr_test.go b/vless/vision_checkptr_test.go
+--- /dev/null
++++ b/vless/vision_checkptr_test.go
+@@ -0,0 +1,67 @@
++package vless
++
++import (
++	"crypto/tls"
++	"net"
++	"reflect"
++	"testing"
++	"unsafe"
++
++	"github.com/sagernet/sing/common/logger"
++)
++
++func TestVisionConnCheckptrStdTLS(t *testing.T) {
++	cRaw, sRaw := newTCPLoopbackPair(t)
++	tlsCfg := newSelfSignedTLS13Config(t)
++
++	srvErr := make(chan error, 1)
++	var srvTLS *tls.Conn
++	go func() {
++		srvTLS = tls.Server(sRaw, tlsCfg)
++		srvErr <- srvTLS.Handshake()
++	}()
++
++	cliTLS := tls.Client(cRaw, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13})
++	if err := cliTLS.Handshake(); err != nil {
++		t.Fatalf("client TLS handshake: %v", err)
++	}
++	if err := <-srvErr; err != nil {
++		t.Fatalf("server TLS handshake: %v", err)
++	}
++	defer func() {
++		_ = cliTLS.Close()
++		_ = srvTLS.Close()
++	}()
++
++	var userUUID [16]byte
++	copy(userUUID[:], "0123456789abcdef")
++
++	for _, tc := range []struct {
++		name    string
++		tlsConn *tls.Conn
++		wrapped bool
++	}{
++		{name: "direct", tlsConn: cliTLS},
++		{name: "wrapped-replaceable", tlsConn: srvTLS, wrapped: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var tlsArg net.Conn = tc.tlsConn
++			if tc.wrapped {
++				tlsArg = &spyDuplexConn{Conn: tc.tlsConn, replaceable: true}
++			}
++			vc, err := NewVisionConn(tc.tlsConn, tlsArg, userUUID, logger.NOP())
++			if err != nil {
++				t.Fatalf("NewVisionConn: %v", err)
++			}
++			elem := reflect.ValueOf(tc.tlsConn).Elem()
++			wantInput := elem.FieldByName("input").Addr().UnsafePointer()
++			wantRawInput := elem.FieldByName("rawInput").Addr().UnsafePointer()
++			if unsafe.Pointer(vc.input) != wantInput {
++				t.Fatalf("vc.input = %p, want %p", vc.input, wantInput)
++			}
++			if unsafe.Pointer(vc.rawInput) != wantRawInput {
++				t.Fatalf("vc.rawInput = %p, want %p", vc.rawInput, wantRawInput)
++			}
++		})
++	}
++}
+diff --git a/vless/vision_checkptr_utls_test.go b/vless/vision_checkptr_utls_test.go
+--- /dev/null
++++ b/vless/vision_checkptr_utls_test.go
+@@ -0,0 +1,75 @@
++//go:build with_utls
++
++package vless
++
++import (
++	"net"
++	"reflect"
++	"testing"
++	"unsafe"
++
++	utls "github.com/metacubex/utls"
++	"github.com/sagernet/sing/common/logger"
++)
++
++func TestVisionConnCheckptrUTLS(t *testing.T) {
++	cRaw, sRaw := newTCPLoopbackPair(t)
++	stdCfg := newSelfSignedTLS13Config(t)
++
++	uSrvCfg := &utls.Config{
++		Certificates: []utls.Certificate{{
++			Certificate: stdCfg.Certificates[0].Certificate,
++			PrivateKey:  stdCfg.Certificates[0].PrivateKey,
++		}},
++		MinVersion: utls.VersionTLS13,
++	}
++
++	srvErr := make(chan error, 1)
++	var srvConn *utls.Conn
++	go func() {
++		srvConn = utls.Server(sRaw, uSrvCfg)
++		srvErr <- srvConn.Handshake()
++	}()
++
++	uCli := utls.UClient(cRaw, &utls.Config{InsecureSkipVerify: true, MinVersion: utls.VersionTLS13}, utls.HelloChrome_Auto)
++	if err := uCli.Handshake(); err != nil {
++		t.Fatalf("uTLS client handshake: %v", err)
++	}
++	if err := <-srvErr; err != nil {
++		t.Fatalf("uTLS server handshake: %v", err)
++	}
++	defer func() {
++		_ = uCli.Close()
++		_ = srvConn.Close()
++	}()
++
++	var userUUID [16]byte
++	copy(userUUID[:], "fedcba9876543210")
++
++	for _, tc := range []struct {
++		name    string
++		tlsArg  net.Conn
++		backing *utls.Conn
++	}{
++		{name: "uconn-direct", tlsArg: uCli, backing: uCli.Conn},
++		{name: "uconn-wrapped", tlsArg: &spyDuplexConn{Conn: uCli, replaceable: true}, backing: uCli.Conn},
++		{name: "conn-direct", tlsArg: srvConn, backing: srvConn},
++		{name: "conn-wrapped", tlsArg: &spyDuplexConn{Conn: srvConn, replaceable: true}, backing: srvConn},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			vc, err := NewVisionConn(tc.tlsArg, tc.tlsArg, userUUID, logger.NOP())
++			if err != nil {
++				t.Fatalf("NewVisionConn: %v", err)
++			}
++			elem := reflect.ValueOf(tc.backing).Elem()
++			wantInput := elem.FieldByName("input").Addr().UnsafePointer()
++			wantRawInput := elem.FieldByName("rawInput").Addr().UnsafePointer()
++			if unsafe.Pointer(vc.input) != wantInput {
++				t.Fatalf("vc.input = %p, want %p", vc.input, wantInput)
++			}
++			if unsafe.Pointer(vc.rawInput) != wantRawInput {
++				t.Fatalf("vc.rawInput = %p, want %p", vc.rawInput, wantRawInput)
++			}
++		})
++	}
++}
